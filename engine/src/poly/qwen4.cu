@@ -907,13 +907,15 @@ __device__ __forceinline__ float load_v1(const uint16_t* vals, Kvq8 vq8, size_t 
 }
 
 // Split-K chunked sparse GQA decode kernel: grid = (n_chunks, n_kv, rows), block = 256.
-template <bool IS_Q8, int G_MAX>
+// G8: exactly eight query heads a KV head (Qwen4), caching queries in registers and using a 9-shuffle reduction.
+template <bool IS_Q8, int G_MAX, bool G8 = false>
 __global__ void __launch_bounds__(256)
 q4_qsa_attend_split_kernel(const float* __restrict__ q, const uint16_t* __restrict__ keys,
                            const uint16_t* __restrict__ vals, Kvq8 kq8, Kvq8 vq8,
                            const int32_t* __restrict__ sel_ids, int sel_cap, const int32_t* __restrict__ sel_count,
                            float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
                            int n_chunks, int dim, int n_head, int n_kv, float scale, int ring) {
+    static_assert(!G8 || G_MAX == 8, "G8 is the eight-head instance");
     __shared__ __align__(16) float sq[G_MAX][256];
     __shared__ float sp[G_MAX][kQsaChunk];
     __shared__ __align__(16) float spt[kQsaChunk][G_MAX];
@@ -922,7 +924,7 @@ q4_qsa_attend_split_kernel(const float* __restrict__ q, const uint16_t* __restri
     const int chunk = blockIdx.x;
     const int kvh = blockIdx.y;
     const int qi = blockIdx.z;
-    const int G = n_head / n_kv;
+    const int G = G8 ? 8 : (n_head / n_kv);
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -951,24 +953,71 @@ q4_qsa_attend_split_kernel(const float* __restrict__ q, const uint16_t* __restri
     __syncthreads();
 
     // Phase 1: scores (8 warps across cells; 32 lanes read 8 consecutive dims = 256 dims coalesced).
-    for (int c = warp; c < n_here; c += 8) {
-        const size_t row = (size_t) scell[c];
-        float dot[G_MAX];
+    if constexpr (G8) {
+        float qr[8][8];
+        const int d0 = lane * 8;
 #pragma unroll
-        for (int h = 0; h < G_MAX; ++h) dot[h] = 0.0f;
-        for (int d0 = lane * 8; d0 < dim; d0 += 256) {
-            float k8[8];
-            load_k8<IS_Q8>(keys, kq8, row, kvh, n_kv, dim, d0, k8);
-            for (int h = 0; h < G; ++h) {
-                const float4 qa = *reinterpret_cast<const float4*>(&sq[h][d0]);
-                const float4 qb = *reinterpret_cast<const float4*>(&sq[h][d0 + 4]);
-                dot[h] += k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
-                          k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
-            }
+        for (int h = 0; h < 8; ++h) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) qr[h][j] = (d0 < dim) ? sq[h][d0 + j] : 0.0f;
         }
-        for (int h = 0; h < G; ++h) {
-            const float s = warp_sum(dot[h]);
-            if (lane == 0) sp[h][c] = s * scale;
+        const bool b16 = (lane & 16) != 0;
+        const bool b8 = (lane & 8) != 0;
+        const bool b4 = (lane & 4) != 0;
+        const int out_h = (b4 ? 1 : 0) + (b8 ? 2 : 0) + (b16 ? 4 : 0);
+        for (int c = warp; c < n_here; c += 8) {
+            const size_t row = (size_t) scell[c];
+            float dot[8];
+#pragma unroll
+            for (int h = 0; h < 8; ++h) dot[h] = 0.0f;
+            if (d0 < dim) {
+                float k8[8];
+                load_k8<IS_Q8>(keys, kq8, row, kvh, n_kv, dim, d0, k8);
+#pragma unroll
+                for (int h = 0; h < 8; ++h) {
+                    dot[h] += k8[0] * qr[h][0] + k8[1] * qr[h][1] + k8[2] * qr[h][2] + k8[3] * qr[h][3] +
+                              k8[4] * qr[h][4] + k8[5] * qr[h][5] + k8[6] * qr[h][6] + k8[7] * qr[h][7];
+                }
+            }
+            float r4[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float keep = b16 ? dot[j + 4] : dot[j];
+                const float send = b16 ? dot[j] : dot[j + 4];
+                r4[j] = keep + __shfl_xor_sync(0xffffffffu, send, 16, WARP);
+            }
+            float r2[2];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const float keep = b8 ? r4[j + 2] : r4[j];
+                const float send = b8 ? r4[j] : r4[j + 2];
+                r2[j] = keep + __shfl_xor_sync(0xffffffffu, send, 8, WARP);
+            }
+            float t = (b4 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, b4 ? r2[0] : r2[1], 4, WARP);
+            t += __shfl_xor_sync(0xffffffffu, t, 2, WARP);
+            t += __shfl_xor_sync(0xffffffffu, t, 1, WARP);
+            if ((lane & 3) == 0) sp[out_h][c] = t * scale;
+        }
+    } else {
+        for (int c = warp; c < n_here; c += 8) {
+            const size_t row = (size_t) scell[c];
+            float dot[G_MAX];
+#pragma unroll
+            for (int h = 0; h < G_MAX; ++h) dot[h] = 0.0f;
+            for (int d0 = lane * 8; d0 < dim; d0 += 256) {
+                float k8[8];
+                load_k8<IS_Q8>(keys, kq8, row, kvh, n_kv, dim, d0, k8);
+                for (int h = 0; h < G; ++h) {
+                    const float4 qa = *reinterpret_cast<const float4*>(&sq[h][d0]);
+                    const float4 qb = *reinterpret_cast<const float4*>(&sq[h][d0 + 4]);
+                    dot[h] += k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
+                              k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
+                }
+            }
+            for (int h = 0; h < G; ++h) {
+                const float s = warp_sum(dot[h]);
+                if (lane == 0) sp[h][c] = s * scale;
+            }
         }
     }
     __syncthreads();
@@ -2195,7 +2244,16 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
         float* part_m = part_buf + acc_floats;
         float* part_l = part_m + ml_floats;
         const dim3 blocks(n_chunks, n_kv, rows);
-        if (is_q8) {
+        if (G == 8 && g_qsa_g8) {
+            if (is_q8)
+                q4_qsa_attend_split_kernel<true, 8, true><<<blocks, 256, 0, cs(stream)>>>(
+                    q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
+                    part_acc, part_m, part_l, n_chunks, dim, n_head, n_kv, scale, ring);
+            else
+                q4_qsa_attend_split_kernel<false, 8, true><<<blocks, 256, 0, cs(stream)>>>(
+                    q, keys, vals, Kvq8{}, Kvq8{}, sel_ids, sel_cap, sel_count,
+                    part_acc, part_m, part_l, n_chunks, dim, n_head, n_kv, scale, ring);
+        } else if (is_q8) {
             if (G <= 8)
                 q4_qsa_attend_split_kernel<true, 8><<<blocks, 256, 0, cs(stream)>>>(
                     q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,

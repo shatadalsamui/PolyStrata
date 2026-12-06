@@ -473,16 +473,25 @@ void test_qsa_g8_bits(std::mt19937& rng) {
             if (q8) { kq.codes = d_kc; kq.scales = d_ks; vq.codes = d_vc; vq.scales = d_vs; }
             const float scale = 1.0f / std::sqrt((float) dim);
             std::vector<float> out8(q.size()), outg(q.size());
-            for (const bool g8 : {true, false}) {
-                q4_qsa_attend_g8(g8);
-                ck(cudaMemset(d_out, 0xff, q.size() * 4), "z");
-                q4_qsa_attend(d_q, q8 ? nullptr : d_kf, q8 ? nullptr : d_vf, kq, vq, d_sel, sel_cap, d_cnt, d_out,
-                              nullptr, 0, dim, n_head, n_kv, rows, scale, 0, nullptr);
-                ck(cudaDeviceSynchronize(), "qsa_g8");
-                ck(cudaMemcpy((g8 ? out8 : outg).data(), d_out, q.size() * 4, cudaMemcpyDeviceToHost), "c");
+            // Check BOTH batch path (40 rows) and split-K decode path (8 rows with part_buf)
+            const size_t part_floats = 16ull * n_head * 33 * (dim + 2);
+            float* d_part = nullptr;
+            ck(cudaMalloc(&d_part, part_floats * 4), "m");
+            for (const int test_rows : {rows, 8}) {
+                for (const bool g8 : {true, false}) {
+                    q4_qsa_attend_g8(g8);
+                    ck(cudaMemset(d_out, 0xff, (size_t) test_rows * n_head * dim * 4), "z");
+                    q4_qsa_attend(d_q, q8 ? nullptr : d_kf, q8 ? nullptr : d_vf, kq, vq, d_sel, sel_cap, d_cnt, d_out,
+                                  test_rows <= 16 ? d_part : nullptr, test_rows <= 16 ? part_floats : 0,
+                                  dim, n_head, n_kv, test_rows, scale, 0, nullptr);
+                    ck(cudaDeviceSynchronize(), "qsa_g8");
+                    ck(cudaMemcpy((g8 ? out8 : outg).data(), d_out, (size_t) test_rows * n_head * dim * 4, cudaMemcpyDeviceToHost), "c");
+                }
+                q4_qsa_attend_g8(true);
+                const size_t n_check = (size_t) test_rows * n_head * dim;
+                for (size_t i = 0; i < n_check; ++i, ++checked) differ += std::memcmp(&out8[i], &outg[i], 4) != 0;
             }
-            q4_qsa_attend_g8(true);
-            for (size_t i = 0; i < q.size(); ++i, ++checked) differ += std::memcmp(&out8[i], &outg[i], 4) != 0;
+            cudaFree(d_part);
             cudaFree(d_q); cudaFree(d_out); cudaFree(d_kf); cudaFree(d_vf); cudaFree(d_kc); cudaFree(d_vc);
             cudaFree(d_ks); cudaFree(d_vs); cudaFree(d_sel); cudaFree(d_cnt);
         }
