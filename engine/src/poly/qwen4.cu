@@ -717,16 +717,20 @@ __device__ __forceinline__ uint32_t order_key(float s) {
 }
 
 // 4-pass 8-bit radix top-k over complete blocks [0, nv), emitting selected cells in ascending order + tail cells.
+// Uses coalesced strided reads for the 4 radix passes, parallel warp scans for digit/offset prefix sums,
+// and warp-coalesced ballot compaction for ascending emit (exact tie-breaking by lowest block index).
 __global__ void __launch_bounds__(256)
 q4_qsa_topk_kernel(const float* __restrict__ score, int score_stride,
                    int32_t* __restrict__ sel_ids, int sel_cap, int32_t* __restrict__ sel_count,
                    int top_blocks, int idx_block, long long pos, const long long* __restrict__ at) {
     __shared__ int hist[256];
-    __shared__ int s_a[256], s_b[256];
+    __shared__ int s_a[8], s_b[8], s_warp[8];
     __shared__ int s_digit, s_above;
 
     const int qi = blockIdx.x;
     const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
     const long long p = (at ? at[0] : pos) + qi;
     const int n_kv = (int) (p + 1);
     const int nv = n_kv / idx_block;
@@ -740,9 +744,6 @@ q4_qsa_topk_kernel(const float* __restrict__ score, int score_stride,
     }
 
     const float* sc = score + (size_t) qi * score_stride;
-    const int per = (nv + 255) / 256;
-    const int b0 = tid * per;
-    const int b1 = (b0 + per < nv) ? (b0 + per) : nv;
 
     uint32_t prefix = 0u;
     int above = 0;
@@ -750,19 +751,38 @@ q4_qsa_topk_kernel(const float* __restrict__ score, int score_stride,
         hist[tid] = 0;
         __syncthreads();
         const uint32_t hi_mask = (shift == 24) ? 0u : (0xffffffffu << (shift + 8));
-        for (int b = b0; b < b1; ++b) {
-            const uint32_t k = order_key(sc[b]);
-            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[(k >> shift) & 255u], 1);
+        const uint32_t pfx_m = prefix & hi_mask;
+        for (int b = tid; b < nv; b += 256) {
+            const uint32_t k = order_key(__ldg(sc + b));
+            if (shift == 24 || (k & hi_mask) == pfx_m) atomicAdd(&hist[(k >> shift) & 255u], 1);
         }
         __syncthreads();
-        if (tid == 0) {
-            int cum = above, d = 255;
-            for (; d > 0; --d) {
-                if (cum + hist[d] >= top_blocks) break;
-                cum += hist[d];
+        // Parallel reverse inclusive scan over hist[255..0] (rev_i = 255 - tid)
+        const int hv = hist[255 - tid];
+        int ex = hv;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int n = __shfl_up_sync(0xffffffffu, ex, o, WARP);
+            if (lane >= o) ex += n;
+        }
+        if (lane == 31) s_warp[warp] = ex;
+        __syncthreads();
+        if (warp == 0) {
+            int wv = (lane < 8) ? s_warp[lane] : 0;
+#pragma unroll
+            for (int o = 1; o < 8; o <<= 1) {
+                const int n = __shfl_up_sync(0xffffffffu, wv, o, WARP);
+                if (lane >= o) wv += n;
             }
-            s_digit = d;
-            s_above = cum;
+            if (lane < 8) s_warp[lane] = wv;
+        }
+        __syncthreads();
+        const int w_off = (warp > 0) ? s_warp[warp - 1] : 0;
+        const int incl = above + w_off + ex;
+        const int excl = incl - hv;
+        if (excl < top_blocks && incl >= top_blocks) {
+            s_digit = 255 - tid;
+            s_above = excl;
         }
         __syncthreads();
         prefix |= (uint32_t) s_digit << shift;
@@ -772,52 +792,73 @@ q4_qsa_topk_kernel(const float* __restrict__ score, int score_stride,
 
     const uint32_t thr = prefix;
     const int eq_budget = top_blocks - above;
-    int gt = 0, eq = 0;
-    for (int b = b0; b < b1; ++b) {
-        const uint32_t k = order_key(sc[b]);
-        if (k > thr) ++gt;
-        else if (k == thr) ++eq;
+
+    // Partition [0, nv) into 8 contiguous per-warp slices; each warp scans coalesced 32-block chunks.
+    const int w_per = (nv + 7) / 8;
+    const int w0 = warp * w_per;
+    const int w1 = min(w0 + w_per, nv);
+    int w_gt = 0, w_eq = 0;
+    for (int b = w0 + lane; b < w1; b += 32) {
+        const uint32_t k = order_key(__ldg(sc + b));
+        if (k > thr) ++w_gt;
+        else if (k == thr) ++w_eq;
     }
-    s_a[tid] = gt;
-    s_b[tid] = eq;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        w_gt += __shfl_xor_sync(0xffffffffu, w_gt, o, WARP);
+        w_eq += __shfl_xor_sync(0xffffffffu, w_eq, o, WARP);
+    }
+    if (lane == 0) {
+        s_a[warp] = w_gt;
+        s_b[warp] = w_eq;
+    }
     __syncthreads();
-    if (tid == 0) {
-        int ag = 0, ae = 0;
-        for (int i = 0; i < 256; ++i) {
-            const int g = s_a[i], e = s_b[i];
-            s_a[i] = ag;
-            s_b[i] = ae;
-            ag += g;
-            ae += e;
+    if (warp == 0) {
+        const int g = (lane < 8) ? s_a[lane] : 0;
+        const int e = (lane < 8) ? s_b[lane] : 0;
+        int pe = e;
+#pragma unroll
+        for (int o = 1; o < 8; o <<= 1) {
+            const int ne = __shfl_up_sync(0xffffffffu, pe, o, WARP);
+            if (lane >= o) pe += ne;
+        }
+        int take_eq = eq_budget - (pe - e);
+        if (take_eq < 0) take_eq = 0;
+        if (take_eq > e) take_eq = e;
+        const int tot_w = g + take_eq;
+        int pt = tot_w;
+#pragma unroll
+        for (int o = 1; o < 8; o <<= 1) {
+            const int nt = __shfl_up_sync(0xffffffffu, pt, o, WARP);
+            if (lane >= o) pt += nt;
+        }
+        if (lane < 8) {
+            s_a[lane] = pt - tot_w;
+            s_b[lane] = take_eq;
         }
     }
     __syncthreads();
-    int my_eq = eq_budget - s_b[tid];
-    if (my_eq < 0) my_eq = 0;
-    if (my_eq > eq) my_eq = eq;
-    const int sel_blocks = gt + my_eq;
-    __syncthreads();
-    s_a[tid] = sel_blocks;
-    __syncthreads();
-    if (tid == 0) {
-        int a = 0;
-        for (int i = 0; i < 256; ++i) {
-            const int c = s_a[i];
-            s_a[i] = a;
-            a += c;
+
+    int wpos = s_a[warp] * idx_block;
+    int eq_left = s_b[warp];
+    const unsigned lower_mask = (1u << lane) - 1u;
+    for (int b_chunk = w0; b_chunk < w1; b_chunk += 32) {
+        const int b = b_chunk + lane;
+        const bool in_r = (b < w1);
+        const uint32_t k = in_r ? order_key(__ldg(sc + b)) : 0u;
+        const bool is_gt = in_r && (k > thr);
+        const bool is_eq = in_r && (k == thr);
+        const unsigned eq_mask = __ballot_sync(0xffffffffu, is_eq);
+        const int eq_rank = __popc(eq_mask & lower_mask);
+        const bool take = is_gt || (is_eq && eq_rank < eq_left);
+        const unsigned take_mask = __ballot_sync(0xffffffffu, take);
+        if (take) {
+            const int dst = wpos + __popc(take_mask & lower_mask) * idx_block;
+            for (int c = 0; c < idx_block; ++c) out[dst + c] = b * idx_block + c;
         }
-    }
-    __syncthreads();
-    int wpos = s_a[tid] * idx_block;
-    int eq_left = my_eq;
-    for (int b = b0; b < b1; ++b) {
-        const uint32_t k = order_key(sc[b]);
-        if (k > thr) {
-            for (int c = 0; c < idx_block; ++c) out[wpos++] = b * idx_block + c;
-        } else if (k == thr && eq_left > 0) {
-            --eq_left;
-            for (int c = 0; c < idx_block; ++c) out[wpos++] = b * idx_block + c;
-        }
+        wpos += __popc(take_mask) * idx_block;
+        const int eq_here = __popc(eq_mask);
+        eq_left -= (eq_here < eq_left) ? eq_here : eq_left;
     }
     if (tid < n_tail) {
         out[top_blocks * idx_block + tid] = nv * idx_block + tid;
