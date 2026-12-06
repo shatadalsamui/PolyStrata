@@ -1797,6 +1797,46 @@ void test_head2_pick(cudaStream_t st) {
     std::printf("PASS head2_pick (%d of %d the exact best; probabilities within 0.05 leaning, 0.25 random)\n", exact,
                 trials);
 }
+void test_qsa_score_tiled_bits(std::mt19937& rng, cudaStream_t st) {
+    const int idx_heads = 4, idx_dim = 128, idx_block = 4;
+    const int max_blocks = 133;  // non-multiple of 8
+    const int64_t pos = 500;     // 500 -> nv=125 < max_blocks, crossing causal boundary as rows grow
+    const int max_rows = 37;
+    auto iq = rand_vec((size_t) max_rows * idx_heads * idx_dim, rng, 1.0f);
+    auto pool = rand_vec((size_t) max_blocks * idx_dim, rng, 1.0f);
+    float *d_iq = nullptr, *d_pool = nullptr, *d_ref = nullptr, *d_got = nullptr;
+    ck(cudaMalloc(&d_iq, iq.size() * 4), "m");
+    ck(cudaMalloc(&d_pool, pool.size() * 4), "m");
+    ck(cudaMalloc(&d_ref, (size_t) max_rows * max_blocks * 4), "m");
+    ck(cudaMalloc(&d_got, (size_t) max_rows * max_blocks * 4), "m");
+    ck(cudaMemcpy(d_iq, iq.data(), iq.size() * 4, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(d_pool, pool.data(), pool.size() * 4, cudaMemcpyHostToDevice), "c");
+    // Reference: single-row q4_qsa_score_kernel (rows == 1) for each row independently
+    for (int t = 0; t < max_rows; ++t) {
+        q4_qsa_score(d_iq + (size_t) t * idx_heads * idx_dim, d_pool, d_ref + (size_t) t * max_blocks,
+                     max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos + t, 1, st);
+    }
+    ck(cudaStreamSynchronize(st), "ref sync");
+    std::vector<float> ref((size_t) max_rows * max_blocks);
+    ck(cudaMemcpy(ref.data(), d_ref, ref.size() * 4, cudaMemcpyDeviceToHost), "c");
+    int checked = 0, differ = 0;
+    for (const int rows : {2, 3, 4, 5, 7, 8, 15, 16, 17, 37}) {
+        ck(cudaMemsetAsync(d_got, 0x55, (size_t) rows * max_blocks * 4, st), "z");
+        q4_qsa_score(d_iq, d_pool, d_got, max_blocks, max_blocks, idx_heads, idx_dim, idx_block, pos, rows, st);
+        ck(cudaStreamSynchronize(st), "got sync");
+        std::vector<float> got((size_t) rows * max_blocks);
+        ck(cudaMemcpy(got.data(), d_got, got.size() * 4, cudaMemcpyDeviceToHost), "c");
+        for (size_t i = 0; i < got.size(); ++i, ++checked)
+            differ += std::memcmp(&got[i], &ref[i], 4) != 0;
+    }
+    cudaFree(d_iq); cudaFree(d_pool); cudaFree(d_ref); cudaFree(d_got);
+    if (differ != 0) {
+        std::fprintf(stderr, "FAIL qsa_score_tiled_bits: %d of %d outputs differ\n", differ, checked);
+        std::exit(1);
+    }
+    std::printf("PASS qsa_score_tiled_bits (%d outputs, bitwise identical to single-row kernel)\n", checked);
+}
+
 }  // namespace
 
 int main() {
@@ -1809,6 +1849,7 @@ int main() {
     test_ple_kernels(rng);
     test_qsa_kernels(rng);
     test_qsa_g8_bits(rng);
+    test_qsa_score_tiled_bits(rng, st);
     test_gdn_sigmoid(rng);
     test_gdn_decode_fused(rng, st);
 #if !defined(STRATA_GPU_METAL)
