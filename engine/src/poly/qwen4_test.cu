@@ -1213,6 +1213,62 @@ void test_moe_combine_gr_write(std::mt19937& rng, cudaStream_t st) {
     std::printf("PASS moe_combine_gr_write (bitwise exact, rows=1/3/8, scale=0/1, tap=0/1)\n");
 }
 
+void test_moe_sum_gr_write_bits(std::mt19937& rng, cudaStream_t st) {
+    const int n_embd = 2048, n_used = 8;
+    for (int hc : {3, 4}) {
+        for (int rows : {1, 17, 64}) {
+            for (bool has_cpu : {false, true}) {
+                const auto r0 = rand_vec((size_t) rows * hc * n_embd, rng, 1.5f);
+                const auto dx0 = rand_vec((size_t) rows * n_used * n_embd, rng, 1.5f);
+                const auto w0 = rand_vec((size_t) rows * n_used, rng, 0.5f);
+                const auto sh0 = rand_vec((size_t) rows * n_embd, rng, 1.5f);
+                const auto cpu0 = rand_vec((size_t) rows * n_embd, rng, 1.5f);
+                const auto inj0 = rand_vec((size_t) rows * hc, rng, 2.0f);
+
+                float *d_r_ref = nullptr, *d_r_fus = nullptr, *d_dx = nullptr, *d_w = nullptr;
+                float *d_sh_ref = nullptr, *d_sh_fus = nullptr, *d_cpu = nullptr, *d_inj = nullptr;
+                ck(cudaMalloc(&d_r_ref, r0.size() * 4), "m");
+                ck(cudaMalloc(&d_r_fus, r0.size() * 4), "m");
+                ck(cudaMalloc(&d_dx, dx0.size() * 4), "m");
+                ck(cudaMalloc(&d_w, w0.size() * 4), "m");
+                ck(cudaMalloc(&d_sh_ref, sh0.size() * 4), "m");
+                ck(cudaMalloc(&d_sh_fus, sh0.size() * 4), "m");
+                ck(cudaMalloc(&d_cpu, cpu0.size() * 4), "m");
+                ck(cudaMalloc(&d_inj, inj0.size() * 4), "m");
+
+                ck(cudaMemcpy(d_r_ref, r0.data(), r0.size() * 4, cudaMemcpyHostToDevice), "c");
+                ck(cudaMemcpy(d_r_fus, r0.data(), r0.size() * 4, cudaMemcpyHostToDevice), "c");
+                ck(cudaMemcpy(d_dx, dx0.data(), dx0.size() * 4, cudaMemcpyHostToDevice), "c");
+                ck(cudaMemcpy(d_w, w0.data(), w0.size() * 4, cudaMemcpyHostToDevice), "c");
+                ck(cudaMemcpy(d_sh_ref, sh0.data(), sh0.size() * 4, cudaMemcpyHostToDevice), "c");
+                ck(cudaMemcpy(d_sh_fus, sh0.data(), sh0.size() * 4, cudaMemcpyHostToDevice), "c");
+                ck(cudaMemcpy(d_cpu, cpu0.data(), cpu0.size() * 4, cudaMemcpyHostToDevice), "c");
+                ck(cudaMemcpy(d_inj, inj0.data(), inj0.size() * 4, cudaMemcpyHostToDevice), "c");
+
+                moe_sum(d_dx, d_w, d_sh_ref, n_embd, n_used, rows, st);
+                if (has_cpu) axpy(d_cpu, 1.0f, d_sh_ref, rows * n_embd, true, st);
+                q4_gr_write(d_r_ref, d_sh_ref, d_inj, n_embd, hc, rows, st);
+
+                q4_moe_sum_gr_write(d_r_fus, d_dx, d_w, d_sh_fus, has_cpu ? d_cpu : nullptr,
+                                    d_inj, n_embd, n_used, hc, rows, st);
+                ck(cudaStreamSynchronize(st), "sync");
+
+                std::vector<float> h_ref(r0.size()), h_fus(r0.size());
+                ck(cudaMemcpy(h_ref.data(), d_r_ref, r0.size() * 4, cudaMemcpyDeviceToHost), "c");
+                ck(cudaMemcpy(h_fus.data(), d_r_fus, r0.size() * 4, cudaMemcpyDeviceToHost), "c");
+                if (std::memcmp(h_ref.data(), h_fus.data(), r0.size() * 4) != 0) {
+                    std::fprintf(stderr, "FAIL q4_moe_sum_gr_write mismatch (hc=%d rows=%d cpu=%d max=%.3e)\n",
+                                 hc, rows, (int) has_cpu, max_diff(h_ref, h_fus));
+                    std::exit(1);
+                }
+                cudaFree(d_r_ref); cudaFree(d_r_fus); cudaFree(d_dx); cudaFree(d_w);
+                cudaFree(d_sh_ref); cudaFree(d_sh_fus); cudaFree(d_cpu); cudaFree(d_inj);
+            }
+        }
+    }
+    std::printf("PASS moe_sum_gr_write_bits (bitwise exact, hc=3/4, rows=1/17/64, cpu=0/1)\n");
+}
+
 void test_mul_sigmoid_q8_1(std::mt19937& rng, cudaStream_t st) {
     const int head_dim = 256, n_head = 16, d_inner = n_head * head_dim;
     for (int rows : {1, 3, 8}) {
@@ -3046,6 +3102,7 @@ int main() {
     test_gr_i8_bits(rng, st);
     test_gr_fused_gemv_and_swiglu(rng, st);
     test_moe_combine_gr_write(rng, st);
+    test_moe_sum_gr_write_bits(rng, st);
     test_mul_sigmoid_q8_1(rng, st);
     test_loop_kernels(rng, st);
     test_loop_adapter_loader(rng, st);

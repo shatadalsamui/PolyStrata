@@ -9556,8 +9556,14 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             share_[size] = std::clamp(0.5 * share_[size] + 0.5 * g / (c + g), 0.05, 0.95);
         }
     }
-    moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
-    if (n_cpu > 0) moe_add(n);
+    if (moe_rows_sum_later(n)) {
+        moe_rows_left_ = true;
+        moe_rows_w_ = d_w;
+        moe_rows_cpu_ = n_cpu > 0 ? h_cpu_ : nullptr;
+    } else {
+        moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
+        if (n_cpu > 0) moe_add(n);
+    }
     if (ahead && holds >= 0) {
         staged_.assign(group_.begin() + round_[(size_t) holds], group_.begin() + round_[(size_t) holds + 1]);
         staged_il_ = il;
@@ -9597,6 +9603,9 @@ void* Engine::record(F&& work, bool run_if_not) {
 #if !defined(STRATA_GPU_METAL)
     const bool left = moe_left_;
     const float* const left_scale = moe_left_scale_;
+    const bool rows_left = moe_rows_left_;
+    const float* const rows_w = moe_rows_w_;
+    const float* const rows_cpu = moe_rows_cpu_;
 #endif
     cudaGraph_t g = nullptr;
     on_before_capture();
@@ -9631,6 +9640,9 @@ void* Engine::record(F&& work, bool run_if_not) {
         ++rec_unrecorded_;
         moe_left_ = left;   // as the recording found them
         moe_left_scale_ = left_scale;
+        moe_rows_left_ = rows_left;
+        moe_rows_w_ = rows_w;
+        moe_rows_cpu_ = rows_cpu;
         if (run_if_not) run_direct(work);
         return nullptr;
     }
@@ -9911,6 +9923,9 @@ void Engine::run(const int32_t* tokens, int n) {
     sync_st("eval");
     moe_left_ = false;
     moe_left_scale_ = nullptr;
+    moe_rows_left_ = false;
+    moe_rows_w_ = nullptr;
+    moe_rows_cpu_ = nullptr;
     reset_call();
     // Greedy answers have to be a function of the request alone: which experts take the GPU path and which the
     // CPU one decides a layer's sums to the last bit (the two paths add in different orders), so the cache's
@@ -9998,7 +10013,7 @@ void Engine::run(const int32_t* tokens, int n) {
     const auto tail = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];
         dbg("ffn", il, fo_, n_embd_);
-        if (replay && L.fixed) replayed(L.tail, (size_t) tail_key(il, m) * recs + rec, [&] { layer_tail(L, il, m); });
+        if (replay && L.fixed && !moe_rows_left_) replayed(L.tail, (size_t) tail_key(il, m) * recs + rec, [&] { layer_tail(L, il, m); });
         else layer_tail(L, il, m);
     };
 
@@ -10363,6 +10378,9 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     sync_st("step");
     moe_left_ = false;
     moe_left_scale_ = nullptr;
+    moe_rows_left_ = false;
+    moe_rows_w_ = nullptr;
+    moe_rows_cpu_ = nullptr;
     reset_call();
     if (n_swap_ > 0) follow(R);
     tok_ = rtok.data();
@@ -11580,6 +11598,9 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
     g = std::max(g, 1);
     moe_left_ = false;
     moe_left_scale_ = nullptr;
+    moe_rows_left_ = false;
+    moe_rows_w_ = nullptr;
+    moe_rows_cpu_ = nullptr;
     reset_call();
     int visits = 0;
     for (int il = lo_; il < hi_; il = next_layer(il)) ++visits;
@@ -11593,6 +11614,9 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
         shared_ahead_ = false;
         moe_left_ = false;
         moe_left_scale_ = nullptr;
+        moe_rows_left_ = false;
+        moe_rows_w_ = nullptr;
+        moe_rows_cpu_ = nullptr;
         reset_call();
     };
     try {

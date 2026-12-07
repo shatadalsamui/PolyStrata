@@ -758,6 +758,15 @@ protected:
     }
     bool moe_left_ = false;
     const float* moe_left_scale_ = nullptr;
+    /// True: moe_rows() leaves the routed experts' sum (dx_ weighted by moe_rows_w_, onto fo_, plus moe_rows_cpu_ when
+    /// non-null) to the family's layer_tail(), setting moe_rows_left_.
+    virtual bool moe_rows_sum_later(int n) const {
+        (void) n;
+        return false;
+    }
+    bool moe_rows_left_ = false;
+    const float* moe_rows_w_ = nullptr;
+    const float* moe_rows_cpu_ = nullptr;
     /// False: nothing on the host reads this call's router scores and experts' input (h_rl_, h_x_), so moe_router()
     /// leaves them on the card.
     virtual bool router_rows_to_host(int n) const {

@@ -112,6 +112,14 @@ protected:
         return whole_rec_ && !bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 8;
 #endif
     }
+    bool moe_rows_sum_later(int n) const override {
+#if defined(STRATA_GPU_METAL)
+        (void) n;
+        return false;
+#else
+        return !opt_.dump && !recording_ && !rows_of_ && n > 0;
+#endif
+    }
     void moe_shared(const Layer& L, int il, int n) override;
     void block_attend(int64_t pos, int n) override;
     void block_rows(int64_t pos, int n) override;

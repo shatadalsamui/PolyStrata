@@ -3216,7 +3216,20 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
         }
         q4_moe_combine_gr_write(r_, fo_, sg_, d_, d_wts_, moe_left_scale_, d_ids_, gr_inj_ffn_,
                                 tap_dst, tap_stride, n_embd_, n_used_, hc_, n, st_);
+    } else if (std::exchange(moe_rows_left_, false)) {
+        q4_moe_sum_gr_write(r_, dx_, moe_rows_w_, fo_, moe_rows_cpu_, gr_inj_ffn_,
+                            n_embd_, n_used_, hc_, n, st_);
+        moe_rows_w_ = nullptr;
+        moe_rows_cpu_ = nullptr;
     } else {
+        const bool can_defer = !loop_on() && whole_rec_ && whole_first_layers() == 0 && !opt_.dump && il + 1 < hi_ &&
+                               !blocks_[(size_t) (il + 1)].has_ple &&
+                               !(df2_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size() &&
+                                 df2_tap_slot_[(size_t) il] >= 0);
+        if (can_defer) {
+            gr_deferred_write_ = true;
+            return;
+        }
         q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, n, st_);
     }
 #endif

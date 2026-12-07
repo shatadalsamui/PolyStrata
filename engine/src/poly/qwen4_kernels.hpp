@@ -23,6 +23,14 @@ void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
 void q4_gr_write(float* r, const float* block_out, const float* inject,
                  int n_embd, int hc, int rows, void* stream);
 
+/// Fused batched MoE routed sum (+ optional CPU add) + residual scatter write in place on r [rows, hc * n_embd]:
+///   bo[t, d]   = shared[t, d] + sum_k w[t, k] * dx[t, k, d] (+ cpu_add[t, d] if non-null)
+///   r[t, c, d] += bo[t, d] * (2.0f * sigmoid(inject[t, c] / hc)).
+/// Bit-exact with moe_sum + optional axpy(1.f, true) + q4_gr_write (does not overwrite `shared`).
+void q4_moe_sum_gr_write(float* r, const float* dx, const float* w, const float* shared,
+                         const float* cpu_add, const float* inject,
+                         int n_embd, int n_used, int hc, int rows, void* stream);
+
 /// Fused residual write of the previous sub-layer + per-stream RMSNorm of the next sub-layer + optional Q8_1 quant.
 /// Updates r in place, writes xn [rows, hc * n_embd], and (when xq != nullptr) Q8_1 blocks of xn into xq.
 void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_inject,

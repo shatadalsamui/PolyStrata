@@ -295,6 +295,45 @@ q4_gr_write_kernel(float* r, const float* block_out,
     }
 }
 
+template <int HC_FIXED = 0>
+__global__ void __launch_bounds__(256)
+q4_moe_sum_gr_write_kernel(float* __restrict__ r,
+                           const float* __restrict__ dx,
+                           const float* __restrict__ w,
+                           const float* __restrict__ shared,
+                           const float* __restrict__ cpu_add,
+                           const float* __restrict__ inject,
+                           int n_embd, int n_used, int hc) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n_embd) return;
+    const int t = blockIdx.y;
+    const size_t first = (size_t) t * n_used;
+    float s = 0.0f;
+    for (int k = 0; k < n_used; ++k) {
+        s += w[first + k] * dx[(first + k) * n_embd + i];
+    }
+    float bo = shared[(size_t) t * n_embd + i] + s;
+    if (cpu_add != nullptr) {
+        bo = bo + cpu_add[(size_t) t * n_embd + i] * 1.0f;
+    }
+    const int H = HC_FIXED > 0 ? HC_FIXED : hc;
+    const size_t t_base = (size_t) t * H;
+    if constexpr (HC_FIXED > 0) {
+#pragma unroll
+        for (int c = 0; c < HC_FIXED; ++c) {
+            const float gw = 2.0f * q4_sigmoid(inject[t_base + c] / float(HC_FIXED));
+            float* r_row = r + (t_base + c) * n_embd;
+            r_row[i] = fmaf(bo, gw, r_row[i]);
+        }
+    } else {
+        for (int c = 0; c < H; ++c) {
+            const float gw = 2.0f * q4_sigmoid(inject[t_base + c] / float(H));
+            float* r_row = r + (t_base + c) * n_embd;
+            r_row[i] = fmaf(bo, gw, r_row[i]);
+        }
+    }
+}
+
 template <bool SPLIT, bool QUANT>
 __global__ void __launch_bounds__(256)
 q4_gr_silu_kernel(const float* __restrict__ in, float* __restrict__ lo, QB* __restrict__ lo_xq,
@@ -2462,6 +2501,21 @@ void q4_gr_write(float* r, const float* block_out, const float* inject,
     if (rows <= 0) return;
     launch_pdl(q4_gr_write_kernel, dim3(rows * hc), dim3(256), 0, cs(stream), r, block_out, inject, n_embd, hc);
     launched("q4_gr_write");
+}
+
+void q4_moe_sum_gr_write(float* r, const float* dx, const float* w, const float* shared,
+                         const float* cpu_add, const float* inject,
+                         int n_embd, int n_used, int hc, int rows, void* stream) {
+    if (rows <= 0) return;
+    const dim3 grid((n_embd + 255) / 256, rows);
+    if (hc == 4) {
+        q4_moe_sum_gr_write_kernel<4><<<grid, 256, 0, cs(stream)>>>(
+            r, dx, w, shared, cpu_add, inject, n_embd, n_used, 4);
+    } else {
+        q4_moe_sum_gr_write_kernel<0><<<grid, 256, 0, cs(stream)>>>(
+            r, dx, w, shared, cpu_add, inject, n_embd, n_used, hc);
+    }
+    launched("q4_moe_sum_gr_write");
 }
 
 void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_inject,
