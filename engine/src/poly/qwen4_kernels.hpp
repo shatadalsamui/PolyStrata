@@ -136,6 +136,16 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                          float eps, void* stream, float* snap_past = nullptr, float* snap_state = nullptr,
                          size_t stride = 0, unsigned snaps = 0);
 
+/// Fused Qwen4 GDN prefill prep + out kernels around gdn_mma for merged qkv_gate [rows, conv_dim + d_inner]
+/// and beta_alpha [rows, 2 * v_heads] (s_dim == 128, no snapshots): replaces 2x q4_split_2d + conv4_silu +
+/// conv4_state + gdn_norm + gdn_log_gates + gdn_out (7 launches -> 2 launches, 0-ULP bit-exact).
+void q4_gdn_prefill_prep(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                         const float* past, const float* dt, const float* a,
+                         float* qkv, float* alpha, float* beta,
+                         int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream);
+void q4_gdn_prefill_out(const float* qkv_gate, float* past, const float* o_norm, float* out,
+                        int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream);
+
 #if defined(STRATA_GPU_METAL)
 /// Fused shared-expert scalar gate + in-place scale: for each row t in [0, rows), computes
 /// s = sigmoid(dot(w_gate, xn[t])) and scales fo[t, :] *= s in one launch.

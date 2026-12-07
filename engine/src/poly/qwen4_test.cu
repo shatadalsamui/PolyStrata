@@ -668,6 +668,120 @@ void test_gdn_decode_fused(std::mt19937& rng, cudaStream_t st) {
     std::printf("PASS gdn_decode_fused (conv+L2+gates+state+sigmoid+Q8_1+snaps parity)\n");
 }
 
+void test_gdn_prefill_fused(std::mt19937& rng, cudaStream_t st) {
+    const int s_dim = 128, v_heads = 4, k_heads = 2, rows = 33;
+    const int conv_dim = (2 * k_heads + v_heads) * s_dim;
+    const int d_inner = v_heads * s_dim;
+    const int qg_stride = conv_dim + d_inner;
+    const size_t past_n = (size_t) conv_dim * 3;
+    const size_t state_n = (size_t) v_heads * s_dim * s_dim;
+    const float eps = 1e-6f;
+
+    auto qg0 = rand_vec((size_t) rows * qg_stride, rng, 0.5f);
+    auto ba0 = rand_vec((size_t) rows * 2 * v_heads, rng, 0.5f);
+    auto conv_w = rand_vec((size_t) conv_dim * 4, rng, 0.4f);
+    auto past0 = rand_vec(past_n, rng, 0.3f);
+    auto state0 = rand_vec(state_n, rng, 0.2f);
+    auto dt = rand_vec(v_heads, rng, 0.2f);
+    auto a = rand_vec(v_heads, rng, 0.2f);
+    for (float& x : a) x = -std::fabs(x) - 0.1f;
+    auto onorm = rand_vec(s_dim, rng, 1.0f);
+
+    float *dqg, *dba, *dcw, *ddt, *da_p, *don;
+    float *dp_ref, *ds_ref, *dproj, *dz, *dqkv_ref, *da_ref, *db_ref, *do_ref;
+    float *dp_fus, *ds_fus, *dqkv_fus, *da_fus, *db_fus, *do_fus;
+    ck(cudaMalloc(&dqg, qg0.size() * 4), "m"); ck(cudaMalloc(&dba, ba0.size() * 4), "m");
+    ck(cudaMalloc(&dcw, conv_w.size() * 4), "m"); ck(cudaMalloc(&ddt, dt.size() * 4), "m");
+    ck(cudaMalloc(&da_p, a.size() * 4), "m"); ck(cudaMalloc(&don, onorm.size() * 4), "m");
+    ck(cudaMalloc(&dp_ref, past_n * 4), "m"); ck(cudaMalloc(&ds_ref, state_n * 4), "m");
+    ck(cudaMalloc(&dproj, (size_t) rows * conv_dim * 4), "m"); ck(cudaMalloc(&dz, (size_t) rows * d_inner * 4), "m");
+    ck(cudaMalloc(&dqkv_ref, (size_t) rows * conv_dim * 4), "m");
+    ck(cudaMalloc(&da_ref, (size_t) rows * v_heads * 4), "m"); ck(cudaMalloc(&db_ref, (size_t) rows * v_heads * 4), "m");
+    ck(cudaMalloc(&do_ref, (size_t) rows * d_inner * 4), "m");
+    ck(cudaMalloc(&dp_fus, past_n * 4), "m"); ck(cudaMalloc(&ds_fus, state_n * 4), "m");
+    ck(cudaMalloc(&dqkv_fus, (size_t) rows * conv_dim * 4), "m");
+    ck(cudaMalloc(&da_fus, (size_t) rows * v_heads * 4), "m"); ck(cudaMalloc(&db_fus, (size_t) rows * v_heads * 4), "m");
+    ck(cudaMalloc(&do_fus, (size_t) rows * d_inner * 4), "m");
+
+    ck(cudaMemcpy(dqg, qg0.data(), qg0.size() * 4, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(dba, ba0.data(), ba0.size() * 4, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(dcw, conv_w.data(), conv_w.size() * 4, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(ddt, dt.data(), dt.size() * 4, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(da_p, a.data(), a.size() * 4, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(don, onorm.data(), onorm.size() * 4, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(dp_ref, past0.data(), past_n * 4, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(ds_ref, state0.data(), state_n * 4, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(dp_fus, past0.data(), past_n * 4, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(ds_fus, state0.data(), state_n * 4, cudaMemcpyHostToDevice), "c");
+
+    // Reference: unfused split + conv4_silu + gdn_step_sigmoid
+    q4_split_2d(dqg, dproj, dz, conv_dim, d_inner, rows, st);
+    q4_split_2d(dba, db_ref, da_ref, v_heads, v_heads, rows, st);
+    conv4_silu(dproj, dp_ref, dcw, dqkv_ref, conv_dim, rows, st);
+    gdn_step_sigmoid(dqkv_ref, da_ref, db_ref, ddt, da_p, ds_ref, dz, don, do_ref,
+                     s_dim, v_heads, k_heads, rows, eps, st);
+
+    // Fused prefill prep + out
+    q4_gdn_prefill_prep(dqg, dba, dcw, dp_fus, ddt, da_p, dqkv_fus, da_fus, db_fus,
+                        s_dim, v_heads, k_heads, rows, eps, st);
+    auto pre_out = rand_vec((size_t) rows * d_inner, rng, 0.7f);
+    ck(cudaMemcpy(do_fus, pre_out.data(), (size_t) rows * d_inner * 4, cudaMemcpyHostToDevice), "c");
+    q4_gdn_prefill_out(dqg, dp_fus, don, do_fus, s_dim, v_heads, k_heads, rows, eps, st);
+    ck(cudaStreamSynchronize(st), "gdn_prefill_fused sync");
+
+    auto cmp_bits = [&](const char* name, const float* d_r, const float* d_f, size_t n) {
+        std::vector<float> hr(n), hf(n);
+        ck(cudaMemcpy(hr.data(), d_r, n * 4, cudaMemcpyDeviceToHost), "c");
+        ck(cudaMemcpy(hf.data(), d_f, n * 4, cudaMemcpyDeviceToHost), "c");
+        for (size_t i = 0; i < n; ++i) {
+            if (std::memcmp(&hr[i], &hf[i], 4) != 0) {
+                std::fprintf(stderr, "FAIL gdn_prefill_fused: %s mismatch at %zu (ref=%g got=%g)\n",
+                             name, i, hr[i], hf[i]);
+                std::exit(1);
+            }
+        }
+    };
+    cmp_bits("past", dp_ref, dp_fus, past_n);
+    cmp_bits("qkv", dqkv_ref, dqkv_fus, (size_t) rows * conv_dim);
+    cmp_bits("beta", db_ref, db_fus, (size_t) rows * v_heads);
+
+    std::vector<float> ha_ref((size_t) rows * v_heads), ha_fus((size_t) rows * v_heads);
+    ck(cudaMemcpy(ha_ref.data(), da_ref, ha_ref.size() * 4, cudaMemcpyDeviceToHost), "c");
+    ck(cudaMemcpy(ha_fus.data(), da_fus, ha_fus.size() * 4, cudaMemcpyDeviceToHost), "c");
+    for (size_t i = 0; i < ha_ref.size(); ++i) {
+        if (std::fabs(std::exp(ha_fus[i]) - ha_ref[i]) > 1e-6f) {
+            std::fprintf(stderr, "FAIL gdn_prefill_fused: alpha mismatch at %zu\n", i);
+            std::exit(1);
+        }
+    }
+    std::vector<float> ho_fus((size_t) rows * d_inner);
+    ck(cudaMemcpy(ho_fus.data(), do_fus, ho_fus.size() * 4, cudaMemcpyDeviceToHost), "c");
+    for (int r = 0; r < rows; ++r) {
+        for (int hv = 0; hv < v_heads; ++hv) {
+            double ss = 0.0;
+            for (int j = 0; j < s_dim; ++j) {
+                const double v = pre_out[(size_t) r * d_inner + hv * s_dim + j];
+                ss += v * v;
+            }
+            const double inv = 1.0 / std::sqrt(ss / s_dim + eps);
+            for (int j = 0; j < s_dim; ++j) {
+                const double zval = qg0[(size_t) r * qg_stride + conv_dim + hv * s_dim + j];
+                const double want = pre_out[(size_t) r * d_inner + hv * s_dim + j] * inv * onorm[j] / (1.0 + std::exp(-zval));
+                const size_t idx = (size_t) r * d_inner + hv * s_dim + j;
+                if (std::fabs(double(ho_fus[idx]) - want) > 1e-5) {
+                    std::fprintf(stderr, "FAIL gdn_prefill_fused: out mismatch at %zu\n", idx);
+                    std::exit(1);
+                }
+            }
+        }
+    }
+    cudaFree(dqg); cudaFree(dba); cudaFree(dcw); cudaFree(ddt); cudaFree(da_p); cudaFree(don);
+    cudaFree(dp_ref); cudaFree(ds_ref); cudaFree(dproj); cudaFree(dz); cudaFree(dqkv_ref);
+    cudaFree(da_ref); cudaFree(db_ref); cudaFree(do_ref);
+    cudaFree(dp_fus); cudaFree(ds_fus); cudaFree(dqkv_fus); cudaFree(da_fus); cudaFree(db_fus); cudaFree(do_fus);
+    std::printf("PASS gdn_prefill_fused (qkv/beta/past bitwise exact, alpha/out verified, rows=%d)\n", rows);
+}
+
 #if !defined(STRATA_GPU_METAL)
 void test_gr_fused_gemv_and_swiglu(std::mt19937& rng, cudaStream_t st) {
     // 1. SwiGLU clamp + Q8_1 fusion (shared expert & routed experts)
@@ -2815,6 +2929,7 @@ int main() {
     test_qsa_topk_exact(rng, st);
     test_gdn_sigmoid(rng);
     test_gdn_decode_fused(rng, st);
+    test_gdn_prefill_fused(rng, st);
 #if !defined(STRATA_GPU_METAL)
     test_gr_fused_gemv_and_swiglu(rng, st);
     test_moe_combine_gr_write(rng, st);

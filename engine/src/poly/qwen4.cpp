@@ -17,6 +17,7 @@
 #endif
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
+#include "strata/kernels/gdn_mma_policy.hpp"
 #endif
 
 #include <algorithm>
@@ -1747,6 +1748,41 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
         lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
         return;
     }
+
+#ifdef STRATA_POLY_GDN_MMA
+    if (gdn_mma_.enabled() && !recording_ && !rows_of_ && B.wqkv_gate.p && B.beta_alpha.p && s_dim_ == 128 &&
+        !snap_bits_ && kernels::gdn_mma_shape(s_dim_, v_heads_, k_heads_, n, false)) {
+        const size_t keys = (size_t) k_heads_ * (size_t) s_dim_;
+        const size_t row = (2 * (size_t) k_heads_ + (size_t) v_heads_) * (size_t) s_dim_;
+        kernels::GdnMmaArgs args{};
+        args.q = qkv_;
+        args.k = qkv_ + keys;
+        args.v = qkv_ + 2 * keys;
+        args.log_decay = alpha_;
+        args.beta = beta_;
+        args.state = args.state_out = S.s;
+        args.output = gated_;
+        args.dim = s_dim_;
+        args.heads = v_heads_;
+        args.key_heads = k_heads_;
+        args.rows = n;
+        args.qk_row_stride = args.v_row_stride = row;
+        args.gate_row_stride = v_heads_;
+        args.query_scale = 1.f;
+        if (kernels::gdn_mma_supported(args) && kernels::gdn_mma_available(s_dim_, v_heads_, k_heads_)) {
+            lin(B.wqkv_gate, xn_, qkv_gate_, n, xq_);
+            lin(B.beta_alpha, xn_, beta_alpha_, n, xq_);
+            q4_gdn_prefill_prep(qkv_gate_, beta_alpha_, fp(B.conv), S.past, fp(B.dt), fp(B.a),
+                                qkv_, alpha_, beta_, s_dim_, v_heads_, k_heads_, n, rms_eps_, st_);
+            if (!kernels::gdn_mma_try(args, st_))
+                throw std::runtime_error("GDN MMA: prepared execution became unavailable");
+            q4_gdn_prefill_out(qkv_gate_, S.past, fp(B.o_norm), gated_,
+                               s_dim_, v_heads_, k_heads_, n, rms_eps_, st_);
+            lin(B.wo, gated_, ao_, n);
+            return;
+        }
+    }
+#endif
 
     float* proj = proj_;
     float* z = z_;

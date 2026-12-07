@@ -1498,6 +1498,89 @@ q4_gdn_out_sigmoid_quant_kernel(float* out, const float* qkv_gate,
     }
 }
 
+__global__ void __launch_bounds__(128)
+q4_gdn_prefill_prep_kernel(const float* __restrict__ qkv_gate, const float* __restrict__ beta_alpha,
+                           const float* __restrict__ conv_w, const float* __restrict__ past,
+                           const float* __restrict__ dt, const float* __restrict__ a,
+                           float* __restrict__ qkv, float* __restrict__ alpha, float* __restrict__ beta,
+                           int s_dim, int v_heads, int k_heads, float eps) {
+    __shared__ float part[4];
+    const int row = int(blockIdx.y);
+    const int blk = int(blockIdx.x);
+    const int j = int(threadIdx.x);
+    const size_t keys = (size_t) k_heads * (size_t) s_dim;
+    const size_t conv_dim = 2 * keys + (size_t) v_heads * (size_t) s_dim;
+    const size_t qg_stride = conv_dim + (size_t) v_heads * (size_t) s_dim;
+    const float* xg = qkv_gate + (size_t) row * qg_stride;
+
+    auto conv_silu_at = [&](int c) -> float {
+        const float* wc = conv_w + 4 * (size_t) c;
+        const float* st = past + (size_t) c * 3;
+        auto in = [&](int r) { return r >= 0 ? qkv_gate[(size_t) r * qg_stride + (size_t) c] : st[3 + r]; };
+        const float s0 = in(row - 3), s1 = in(row - 2), s2 = in(row - 1), v = xg[c];
+        const float y = s0 * wc[0] + s1 * wc[1] + s2 * wc[2] + v * wc[3];
+        return y * q4_sigmoid(y);
+    };
+
+    if (blk < k_heads) {
+        const int cq = blk * s_dim + j;
+        const int ck = int(keys) + cq;
+        const float q = conv_silu_at(cq);
+        const float k = conv_silu_at(ck);
+        const float qs = block_sum_128(q * q, part);
+        const float ks = block_sum_128(k * k, part);
+        float* dst = qkv + (size_t) row * conv_dim;
+        dst[cq] = q / sqrtf(qs + eps) * (1.0f / sqrtf(float(s_dim)));
+        dst[ck] = k / sqrtf(ks + eps);
+    } else {
+        const int hv = blk - k_heads;
+        const int cv = 2 * int(keys) + hv * s_dim + j;
+        qkv[(size_t) row * conv_dim + (size_t) cv] = conv_silu_at(cv);
+        if (j == 0) {
+            const float* ba = beta_alpha + (size_t) row * (2 * (size_t) v_heads);
+            const float beta_raw = ba[hv];
+            const float alpha_raw = ba[v_heads + hv];
+            const float g = alpha_raw + dt[hv];
+            const size_t at = (size_t) row * (size_t) v_heads + (size_t) hv;
+            alpha[at] = (g > 20.0f ? g : logf(1.0f + expf(g))) * a[hv];
+            beta[at] = q4_sigmoid(beta_raw);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128)
+q4_gdn_prefill_out_kernel(const float* __restrict__ qkv_gate, float* __restrict__ past,
+                          const float* __restrict__ o_norm, float* __restrict__ out,
+                          int s_dim, int v_heads, int k_heads, int rows, float eps) {
+    __shared__ float part[4];
+    const int hv = int(blockIdx.x);
+    const int row = int(blockIdx.y);
+    const int j = int(threadIdx.x);
+    const size_t conv_dim = (size_t) (2 * k_heads + v_heads) * (size_t) s_dim;
+    const size_t d_inner = (size_t) v_heads * (size_t) s_dim;
+    const size_t qg_stride = conv_dim + d_inner;
+    const size_t off = (size_t) hv * (size_t) s_dim + (size_t) j;
+    const size_t at = (size_t) row * d_inner + off;
+
+    const float o = out[at];
+    const float os = block_sum_128(o * o, part);
+    const float gate = qkv_gate[(size_t) row * qg_stride + conv_dim + off];
+    out[at] = o / sqrtf(os / float(s_dim) + eps) * o_norm[j] * q4_sigmoid(gate);
+
+    if (row == rows - 1) {
+        const int c0 = int(off);
+        const int c1 = c0 + int(d_inner);
+        auto upd = [&](int c) {
+            float* st = past + (size_t) c * 3;
+            auto in = [&](int r) { return r >= 0 ? qkv_gate[(size_t) r * qg_stride + (size_t) c] : st[3 + r]; };
+            const float a = in(rows - 3), b = in(rows - 2), d = in(rows - 1);
+            st[0] = a; st[1] = b; st[2] = d;
+        };
+        upd(c0);
+        if (c1 < int(conv_dim)) upd(c1);
+    }
+}
+
 // ---- 6. CUDA/HIP Fused MoE & GR Acceleration Kernels ----
 
 __global__ void __launch_bounds__(256)
@@ -2358,6 +2441,28 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
         launch_pdl(q4_gdn_out_sigmoid_quant_kernel<false>, dim3(rows * v_heads), dim3(s_dim), 0, cs(stream),
                    out, qkv_gate, o_norm, (QB*) nullptr, s_dim, v_heads, conv_dim, eps);
     launched("q4_gdn_out_sigmoid_quant");
+}
+
+void q4_gdn_prefill_prep(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                         const float* past, const float* dt, const float* a,
+                         float* qkv, float* alpha, float* beta,
+                         int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream) {
+    if (rows <= 0) return;
+    if (s_dim != 128)
+        throw std::invalid_argument("q4_gdn_prefill_prep: requires s_dim == 128");
+    q4_gdn_prefill_prep_kernel<<<dim3((unsigned) (k_heads + v_heads), (unsigned) rows), 128, 0, cs(stream)>>>(
+        qkv_gate, beta_alpha, conv_w, past, dt, a, qkv, alpha, beta, s_dim, v_heads, k_heads, eps);
+    launched("q4_gdn_prefill_prep");
+}
+
+void q4_gdn_prefill_out(const float* qkv_gate, float* past, const float* o_norm, float* out,
+                        int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream) {
+    if (rows <= 0) return;
+    if (s_dim != 128)
+        throw std::invalid_argument("q4_gdn_prefill_out: requires s_dim == 128");
+    q4_gdn_prefill_out_kernel<<<dim3((unsigned) v_heads, (unsigned) rows), 128, 0, cs(stream)>>>(
+        qkv_gate, past, o_norm, out, s_dim, v_heads, k_heads, rows, eps);
+    launched("q4_gdn_prefill_out");
 }
 
 void q4_swiglu_clamp_q8_1(const float* gate, const float* up, void* q8, int n, int rows, float limit, void* stream) {
