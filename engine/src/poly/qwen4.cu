@@ -686,6 +686,32 @@ __device__ __forceinline__ float q4_qsa_reduce4_exact(float d0, float d1, float 
     return ((rel + h1) + h2) + h3;
 }
 
+// Transposed 16-dot (4 blocks x 4 heads) warp reduction (19 shuffles instead of 36),
+// preserving exact xor 16/8/4/2/1 + ((h0+h1)+h2)+h3 reduction order: lanes {0,2,4,6} return blocks 0..3.
+__device__ __forceinline__ float q4_qsa_reduce16_exact(
+    const float (&d)[4][4], bool b16, bool b8, bool b4, bool b2) {
+    float r[4][2];
+#pragma unroll
+    for (int ib = 0; ib < 4; ++ib) {
+        r[ib][0] = (b16 ? d[ib][2] : d[ib][0]) + __shfl_xor_sync(0xffffffffu, b16 ? d[ib][0] : d[ib][2], 16, WARP);
+        r[ib][1] = (b16 ? d[ib][3] : d[ib][1]) + __shfl_xor_sync(0xffffffffu, b16 ? d[ib][1] : d[ib][3], 16, WARP);
+    }
+    float s8[4];
+#pragma unroll
+    for (int ib = 0; ib < 4; ++ib) {
+        s8[ib] = (b8 ? r[ib][1] : r[ib][0]) + __shfl_xor_sync(0xffffffffu, b8 ? r[ib][0] : r[ib][1], 8, WARP);
+    }
+    const float w0 = (b4 ? s8[2] : s8[0]) + __shfl_xor_sync(0xffffffffu, b4 ? s8[0] : s8[2], 4, WARP);
+    const float w1 = (b4 ? s8[3] : s8[1]) + __shfl_xor_sync(0xffffffffu, b4 ? s8[1] : s8[3], 4, WARP);
+    float u = (b2 ? w1 : w0) + __shfl_xor_sync(0xffffffffu, b2 ? w0 : w1, 2, WARP);
+    u += __shfl_xor_sync(0xffffffffu, u, 1, WARP);
+    const float rel = u > 0.0f ? u : 0.0f;
+    const float h1 = __shfl_down_sync(0xffffffffu, rel, 8, WARP);
+    const float h2 = __shfl_down_sync(0xffffffffu, rel, 16, WARP);
+    const float h3 = __shfl_down_sync(0xffffffffu, rel, 24, WARP);
+    return ((rel + h1) + h2) + h3;
+}
+
 // Register-tiled zero-barrier QSA indexer scoring for idx_heads == 4, idx_dim == 128:
 // each warp holds NB idx_pool blocks in registers and reuses them across QT queries, hoisting the causal boundary check.
 template <int QT, int NB>
@@ -729,6 +755,8 @@ q4_qsa_score_h4_kernel(const float* __restrict__ idx_q, const float* __restrict_
     const float inv_sqrt_d = rsqrtf(float(idx_dim));
     const bool b16 = (lane & 16) != 0;
     const bool b8  = (lane & 8) != 0;
+    const bool b4  = (lane & 4) != 0;
+    const bool b2  = (lane & 2) != 0;
     const bool all_valid = (b_base + NB <= max_blocks) && ((long long) (b_base + NB - 1) < nv_min);
 
     if (all_valid) {
@@ -742,15 +770,29 @@ q4_qsa_score_h4_kernel(const float* __restrict__ idx_q, const float* __restrict_
             const float4 q2 = __ldg(reinterpret_cast<const float4*>(qt + 256));
             const float4 q3 = __ldg(reinterpret_cast<const float4*>(qt + 384));
             float* srow = score + (size_t) t * score_stride + b_base;
+            if constexpr (NB == 4) {
+                float ds[4][4];
 #pragma unroll
-            for (int ib = 0; ib < NB; ++ib) {
-                const float4 kv = k4[ib];
-                const float d0 = kv.x * q0.x + kv.y * q0.y + kv.z * q0.z + kv.w * q0.w;
-                const float d1 = kv.x * q1.x + kv.y * q1.y + kv.z * q1.z + kv.w * q1.w;
-                const float d2 = kv.x * q2.x + kv.y * q2.y + kv.z * q2.z + kv.w * q2.w;
-                const float d3 = kv.x * q3.x + kv.y * q3.y + kv.z * q3.z + kv.w * q3.w;
-                const float tot = q4_qsa_reduce4_exact(d0, d1, d2, d3, b16, b8);
-                if (lane == 0) srow[ib] = tot * inv_sqrt_d;
+                for (int ib = 0; ib < 4; ++ib) {
+                    const float4 kv = k4[ib];
+                    ds[ib][0] = kv.x * q0.x + kv.y * q0.y + kv.z * q0.z + kv.w * q0.w;
+                    ds[ib][1] = kv.x * q1.x + kv.y * q1.y + kv.z * q1.z + kv.w * q1.w;
+                    ds[ib][2] = kv.x * q2.x + kv.y * q2.y + kv.z * q2.z + kv.w * q2.w;
+                    ds[ib][3] = kv.x * q3.x + kv.y * q3.y + kv.z * q3.z + kv.w * q3.w;
+                }
+                const float tot = q4_qsa_reduce16_exact(ds, b16, b8, b4, b2);
+                if ((lane & 1) == 0 && lane < 8) srow[lane >> 1] = tot * inv_sqrt_d;
+            } else {
+#pragma unroll
+                for (int ib = 0; ib < NB; ++ib) {
+                    const float4 kv = k4[ib];
+                    const float d0 = kv.x * q0.x + kv.y * q0.y + kv.z * q0.z + kv.w * q0.w;
+                    const float d1 = kv.x * q1.x + kv.y * q1.y + kv.z * q1.z + kv.w * q1.w;
+                    const float d2 = kv.x * q2.x + kv.y * q2.y + kv.z * q2.z + kv.w * q2.w;
+                    const float d3 = kv.x * q3.x + kv.y * q3.y + kv.z * q3.z + kv.w * q3.w;
+                    const float tot = q4_qsa_reduce4_exact(d0, d1, d2, d3, b16, b8);
+                    if (lane == 0) srow[ib] = tot * inv_sqrt_d;
+                }
             }
         }
     } else {
@@ -763,21 +805,39 @@ q4_qsa_score_h4_kernel(const float* __restrict__ idx_q, const float* __restrict_
             const float4 q2 = __ldg(reinterpret_cast<const float4*>(qt + 256));
             const float4 q3 = __ldg(reinterpret_cast<const float4*>(qt + 384));
             float* srow = score + (size_t) t * score_stride + b_base;
+            if constexpr (NB == 4) {
+                float ds[4][4];
 #pragma unroll
-            for (int ib = 0; ib < NB; ++ib) {
-                const int bi = b_base + ib;
-                if (bi >= max_blocks) continue;
-                if ((long long) bi >= nv) {
-                    if (lane == 0) srow[ib] = -INFINITY;
-                    continue;
+                for (int ib = 0; ib < 4; ++ib) {
+                    const float4 kv = k4[ib];
+                    ds[ib][0] = kv.x * q0.x + kv.y * q0.y + kv.z * q0.z + kv.w * q0.w;
+                    ds[ib][1] = kv.x * q1.x + kv.y * q1.y + kv.z * q1.z + kv.w * q1.w;
+                    ds[ib][2] = kv.x * q2.x + kv.y * q2.y + kv.z * q2.z + kv.w * q2.w;
+                    ds[ib][3] = kv.x * q3.x + kv.y * q3.y + kv.z * q3.z + kv.w * q3.w;
                 }
-                const float4 kv = k4[ib];
-                const float d0 = kv.x * q0.x + kv.y * q0.y + kv.z * q0.z + kv.w * q0.w;
-                const float d1 = kv.x * q1.x + kv.y * q1.y + kv.z * q1.z + kv.w * q1.w;
-                const float d2 = kv.x * q2.x + kv.y * q2.y + kv.z * q2.z + kv.w * q2.w;
-                const float d3 = kv.x * q3.x + kv.y * q3.y + kv.z * q3.z + kv.w * q3.w;
-                const float tot = q4_qsa_reduce4_exact(d0, d1, d2, d3, b16, b8);
-                if (lane == 0) srow[ib] = tot * inv_sqrt_d;
+                const float tot = q4_qsa_reduce16_exact(ds, b16, b8, b4, b2);
+                if ((lane & 1) == 0 && lane < 8) {
+                    const int ib = lane >> 1;
+                    const int bi = b_base + ib;
+                    if (bi < max_blocks) srow[ib] = ((long long) bi < nv) ? (tot * inv_sqrt_d) : -INFINITY;
+                }
+            } else {
+#pragma unroll
+                for (int ib = 0; ib < NB; ++ib) {
+                    const int bi = b_base + ib;
+                    if (bi >= max_blocks) continue;
+                    if ((long long) bi >= nv) {
+                        if (lane == 0) srow[ib] = -INFINITY;
+                        continue;
+                    }
+                    const float4 kv = k4[ib];
+                    const float d0 = kv.x * q0.x + kv.y * q0.y + kv.z * q0.z + kv.w * q0.w;
+                    const float d1 = kv.x * q1.x + kv.y * q1.y + kv.z * q1.z + kv.w * q1.w;
+                    const float d2 = kv.x * q2.x + kv.y * q2.y + kv.z * q2.z + kv.w * q2.w;
+                    const float d3 = kv.x * q3.x + kv.y * q3.y + kv.z * q3.z + kv.w * q3.w;
+                    const float tot = q4_qsa_reduce4_exact(d0, d1, d2, d3, b16, b8);
+                    if (lane == 0) srow[ib] = tot * inv_sqrt_d;
+                }
             }
         }
     }
@@ -1180,7 +1240,8 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
                            const uint16_t* __restrict__ vals, Kvq8 kq8, Kvq8 vq8,
                            const int32_t* __restrict__ sel_ids, int sel_cap, const int32_t* __restrict__ sel_count,
                            float* __restrict__ out, int dim, int n_head, int n_kv, float scale, int ring) {
-    __shared__ __align__(16) float sq[G_MAX][256];
+    struct EmptySq {};
+    __shared__ __align__(16) std::conditional_t<G8, EmptySq, float[G_MAX][256]> sq;
     __shared__ float sp[G_MAX][kQsaChunk];
     __shared__ __align__(16) float spt[kQsaChunk][G_MAX];  // the chunk's weights by key, for float4 reads in the V sum
     __shared__ int scell[kQsaChunk];
@@ -1197,32 +1258,36 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
     const int n_ids = sel_count[qi];
 
     const float* q_base = q + ((size_t) qi * n_head + (size_t) kvh * G) * dim;
-    for (int i = tid; i < G * dim; i += 256) {
-        sq[i / dim][i % dim] = q_base[i];
+    if constexpr (!G8) {
+        for (int i = tid; i < G * dim; i += 256) {
+            sq[i / dim][i % dim] = q_base[i];
+        }
     }
     if (tid < G) {
         s_m[tid] = -FLT_MAX;
         s_l[tid] = 0.0f;
     }
-    __syncthreads();
+    if constexpr (!G8) __syncthreads();
 
     float acc[G_MAX];
 #pragma unroll
     for (int h = 0; h < G_MAX; ++h) acc[h] = 0.0f;
 
-    // Eight query heads a KV head (Qwen4): each lane keeps its eight dimensions of the eight queries in registers
-    // instead of reading them from shared memory for every key, and the eight dot products are summed across the warp
-    // in one transposed reduction (9 shuffles instead of 40). The pairs added are the ones warp_sum() adds (xor 16, 8,
-    // 4, 2, 1), so every score has the same bits.
+    // Eight query heads a KV head (Qwen4): load queries directly into registers (skipping 8 KB sq SMEM + barrier),
+    // and sum the 8 dot products in one transposed warp reduction (preserving warp_sum xor 16/8/4/2/1 order).
     static_assert(!G8 || G_MAX == 8, "G8 is the eight-head instance");
     constexpr bool g8 = G8;
     float qr[8][8];
     if constexpr (g8) {
         const int d0 = lane * 8;
+        if (d0 < dim) {
 #pragma unroll
-        for (int h = 0; h < 8; ++h) {
-#pragma unroll
-            for (int j = 0; j < 8; ++j) qr[h][j] = (d0 < dim) ? sq[h][d0 + j] : 0.0f;
+            for (int h = 0; h < 8; ++h) {
+                const float4 qa = __ldg(reinterpret_cast<const float4*>(q_base + (size_t) h * dim + d0));
+                const float4 qb = __ldg(reinterpret_cast<const float4*>(q_base + (size_t) h * dim + d0 + 4));
+                qr[h][0] = qa.x; qr[h][1] = qa.y; qr[h][2] = qa.z; qr[h][3] = qa.w;
+                qr[h][4] = qb.x; qr[h][5] = qb.y; qr[h][6] = qb.z; qr[h][7] = qb.w;
+            }
         }
     }
 
@@ -1307,8 +1372,12 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
             const float w1 = (lane + 32 < n_here) ? expf(s1 - m_new) : 0.0f;
             const float l_chunk = warp_sum(w0 + w1);
             __syncwarp();
-            if (lane < n_here) sp[h][lane] = w0, spt[lane][h] = w0;
-            if (lane + 32 < n_here) sp[h][lane + 32] = w1, spt[lane + 32][h] = w1;
+            if constexpr (!g8) {
+                if (lane < n_here) sp[h][lane] = w0;
+                if (lane + 32 < n_here) sp[h][lane + 32] = w1;
+            }
+            if (lane < n_here) spt[lane][h] = w0;
+            if (lane + 32 < n_here) spt[lane + 32][h] = w1;
             if (lane == 0) {
                 s_alpha[h] = alpha;
                 s_m[h] = m_new;
@@ -2590,7 +2659,7 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
         float* part_m = part_buf + acc_floats;
         float* part_l = part_m + ml_floats;
         const dim3 blocks(n_chunks, n_kv, rows);
-        if (G == 8 && g_qsa_g8) {
+        if (G == 8 && g_qsa_g8 && dim <= 256) {
             if (is_q8)
                 q4_qsa_attend_split_kernel<true, 8, true><<<blocks, 256, 0, cs(stream)>>>(
                     q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
@@ -2622,7 +2691,7 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
             part_acc, part_m, part_l, out, n_chunks, dim, n_head);
     } else {
         const dim3 blocks(n_kv, rows);
-        if (G == 8 && g_qsa_g8) {
+        if (G == 8 && g_qsa_g8 && dim <= 256) {
             if (is_q8)
                 q4_qsa_attend_batch_kernel<true, 8, true><<<blocks, 256, 0, cs(stream)>>>(
                     q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
@@ -3772,8 +3841,12 @@ q4_qsa_attend_nvfp4_batch_kernel(const float* __restrict__ q, const uint8_t* __r
             const float w1 = (lane + 32 < n_here && s1 > -FLT_MAX * 0.5f) ? expf(s1 - m_new) : 0.0f;
             const float l_chunk = warp_sum(w0 + w1);
             __syncwarp();
-            if (lane < n_here) sp[h][lane] = w0, spt[lane][h] = w0;
-            if (lane + 32 < n_here) sp[h][lane + 32] = w1, spt[lane + 32][h] = w1;
+            if constexpr (!G8) {
+                if (lane < n_here) sp[h][lane] = w0;
+                if (lane + 32 < n_here) sp[h][lane + 32] = w1;
+            }
+            if (lane < n_here) spt[lane][h] = w0;
+            if (lane + 32 < n_here) spt[lane + 32][h] = w1;
             if (lane == 0) {
                 s_alpha[h] = alpha;
                 s_m[h] = m_new;
@@ -4407,8 +4480,12 @@ q4_attend_nvfp4_batch_kernel(const float* __restrict__ q, const uint8_t* __restr
             const float w1 = (lane + 32 < n_here && s1 > -INFINITY) ? expf(s1 - m_new) : 0.0f;
             const float l_chunk = warp_sum(w0 + w1);
             __syncwarp();
-            if (lane < n_here) sp[h][lane] = w0, spt[lane][h] = w0;
-            if (lane + 32 < n_here) sp[h][lane + 32] = w1, spt[lane + 32][h] = w1;
+            if constexpr (!G8) {
+                if (lane < n_here) sp[h][lane] = w0;
+                if (lane + 32 < n_here) sp[h][lane + 32] = w1;
+            }
+            if (lane < n_here) spt[lane][h] = w0;
+            if (lane + 32 < n_here) spt[lane + 32][h] = w1;
             if (lane == 0) {
                 s_alpha[h] = alpha;
                 s_m[h] = m_new;
