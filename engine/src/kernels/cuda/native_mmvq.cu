@@ -2085,6 +2085,53 @@ __global__ void native_mmvq_slots_warp_kernel(S slots, int n_in, int n_out) {
     }
 }
 
+// 2-warp-per-row-group slots kernel when a row's blocks span 2 warps (e.g. Q6_K down projection of 512 values:
+// 2 blocks * 32 lanes = 64 lanes): warps (0,1) and (2,3) each compute ROWS independent rows, halving CTAs and SMEM
+// while adding the two warps' partials + 0.0f + 0.0f before warp_sum, bit-for-bit identical to native_mmvq_slots_kernel.
+template<typename F, int ROWS, typename S>
+__launch_bounds__(WARPS * WARP, 4)
+__global__ void native_mmvq_slots_2warp_kernel(S slots, int n_in, int n_out) {
+    const SlotPtrs at = slot_ptrs(slots, int(blockIdx.y));
+    const auto* w = static_cast<const typename F::Block*>(at.w);
+    const auto* x = static_cast<const Q81Block*>(at.x);
+    float* y = at.y;
+    const int pair = int(threadIdx.y) >> 1;
+    const int wy = int(threadIdx.y) & 1;
+    const int lane = int(threadIdx.x);
+    const int ltid = WARP * wy + lane;
+    const int row0 = ROWS * (2 * int(blockIdx.x) + pair);
+    const int blocks_per_row = n_in / F::DIV;
+    float tmp[ROWS] = {};
+    if (row0 < n_out) {
+        for (int kbx = ltid / F::T; kbx < blocks_per_row; kbx += F::BPI) {
+            const int kby = kbx * F::KBY;
+            const int kqs = F::kqs(ltid);
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+                if (row0 + i < n_out) {
+                    const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                    tmp[i] += F::apply(F::load(w + block, kqs), x + kby, kqs);
+                }
+            }
+        }
+    }
+    __shared__ float partial[2][ROWS][WARP];
+    if (wy == 1) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) partial[pair][i][lane] = tmp[i];
+    }
+    __syncthreads();
+    if (wy > 0 || row0 >= n_out) return;
+#pragma unroll
+    for (int i = 0; i < ROWS; ++i) {
+        tmp[i] += partial[pair][i][lane];
+        tmp[i] += 0.0f;
+        tmp[i] += 0.0f;
+        tmp[i] = warp_sum(tmp[i]);
+        if (lane == i && row0 + i < n_out) y[row0 + i] = tmp[i];
+    }
+}
+
 template<typename F, typename S>
 void launch_slots(const S& slots, int count, int n_in, int n_out, cudaStream_t s) {
     const dim3 threads(WARP, WARPS);
@@ -2097,6 +2144,12 @@ void launch_slots(const S& slots, int count, int n_in, int n_out, cudaStream_t s
             const dim3 blocks(unsigned((std::size_t(n_out) + ROWS * WARPS - 1) / (ROWS * WARPS)), unsigned(count));
             native_mmvq_slots_warp_kernel<F, ROWS, S, 1><<<blocks, threads, 0, s>>>(slots, n_in, n_out);
         }
+        return;
+    }
+    if (native_mmvq_slots_wide() && n_in % F::DIV == 0 && (n_in / F::DIV) * F::T == 2 * WARP) {
+        constexpr int ROWS = 2;
+        const dim3 blocks(unsigned((std::size_t(n_out) + 2 * ROWS - 1) / (2 * ROWS)), unsigned(count));
+        native_mmvq_slots_2warp_kernel<F, ROWS, S><<<blocks, threads, 0, s>>>(slots, n_in, n_out);
         return;
     }
     if (n_in / F::DIV < F::BPI) {
@@ -4759,11 +4812,7 @@ void launch_slots_of(int ggml_type, const S& slots, int count, int n_in, int n_o
 bool native_mmvq_slots_wide() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_SLOTS_WARP");
-#if defined(__HIPCC__)
         return v == nullptr || v[0] != '0';
-#else
-        return v != nullptr && v[0] == '1';
-#endif
     }();
     return on;
 }

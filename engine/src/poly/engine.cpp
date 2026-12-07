@@ -6955,10 +6955,17 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 m = std::min({per, (i0 < own_at ? own_at : n_cached) - i0, kSumRows - i0 % kSumRows});
                 if (i0 == own_at)
                     ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ahead_[kAheadGroups].up, 0), "upload ahead");
+                int ord[kSlots];
+                for (int j = 0; j < m; ++j) ord[j] = j;
+                if (n > 1 && m > 2)
+                    std::stable_sort(ord, ord + m, [&](int a, int b) {
+                        return cached[i0 + a].slot < cached[i0 + b].slot;
+                    });
                 kernels::MmvqSlots gate_up{}, up{}, down{};
                 gate_up.lanes = up.lanes = down.lanes = lane_slots_;
                 for (int j = 0; j < m; ++j) {
-                    const Cached& c = cached[i0 + j];
+                    const int oj = ord[j];
+                    const Cached& c = cached[i0 + oj];
                     gate_up.w[j] = c.slot;
                     gate_up.x[j] = (const uint8_t*) xq_ + (size_t) c.row * xq_row;
                     gate_up.y[j] = g_ + (size_t) j * 2 * ff;
@@ -6967,7 +6974,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                     up.y[j] = gate_up.y[j] + ff;
                     down.w[j] = c.slot + L.gu2();
                     down.x[j] = (const uint8_t*) q8_ + (size_t) j * q8_row;
-                    down.y[j] = d_ + (size_t) ((i0 + j) % kSumRows) * e_row;
+                    down.y[j] = d_ + (size_t) ((i0 + oj) % kSumRows) * e_row;
                 }
                 // a mixed layer's gate and up are each a matrix of n_ff rows of its own type, up's into the second half
                 const int gu_rows = L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_;
@@ -6981,11 +6988,18 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                         kernels::native_mmvq((int) L.u_type, up.w[j], up.x[j], up.y[j], n_embd_, n_ff_exp_, 1, st_);
                 }
                 ExpertScales es = expert_scales(L);
-                for (int j = 0; j < m && (es.gate || es.up); ++j) es.e[j] = cached[i0 + j].e;
+                for (int j = 0; j < m && (es.gate || es.up); ++j) es.e[j] = cached[i0 + ord[j]].e;
+                bool fused_q8 = false;
                 if (situ_beta_ > 0) situ_rows(g_, h_, n_ff_exp_, m, situ_beta_, situ_lb_, st_, nullptr, &es);
                 else if (gelu_) geglu_rows(g_, h_, n_ff_exp_, m, st_, &es);
+#if !defined(STRATA_GPU_METAL)
+                else if (swiglu_q8_ && (n_ff_exp_ % 32 == 0)) {
+                    swiglu_clamp_q8_rows(g_, q8_, n_ff_exp_, m, limit, st_, &es);
+                    fused_q8 = true;
+                }
+#endif
                 else swiglu_clamp_rows(g_, h_, n_ff_exp_, m, limit, st_, &es);
-                kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_, m, st_);
+                if (!fused_q8) kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_, m, st_);
                 if (!(m > 1 && kernels::native_mmvq_slots((int) L.d_type, down, m, n_ff_exp_, n_embd_, st_)))
                     for (int j = 0; j < m; ++j)
                         kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_exp_, n_embd_, 1,
@@ -6993,7 +7007,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 for (int j = 0; j < m; ++j) {
                     const Cached& c = cached[i0 + j];
                     const int k = (i0 + j) % kSumRows;
-                    sum.x[k] = down.y[j];
+                    sum.x[k] = d_ + (size_t) k * e_row;
                     sum.acc[k] = fo_ + (size_t) c.row * e_row;
                     sum.w[k] = c.w;
                     if (k == kSumRows - 1 || i0 + j == n_cached - 1) add_scaled(sum, k + 1, n_embd_, st_);
@@ -7385,10 +7399,17 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
             m = std::min({per, (i0 < own_at ? own_at : n_cached) - i0, kSumRows - i0 % kSumRows});
             if (i0 == own_at)
                 ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ahead_[kAheadGroups].up, 0), "upload ahead");
+            int ord[kSlots];
+            for (int j = 0; j < m; ++j) ord[j] = j;
+            if (n > 1 && m > 2)
+                std::stable_sort(ord, ord + m, [&](int a, int b) {
+                    return cached[(size_t) (i0 + a)].slot < cached[(size_t) (i0 + b)].slot;
+                });
             kernels::MmvqSlots gate_up{}, up{}, down{};
             gate_up.lanes = up.lanes = down.lanes = lane_slots_;
             for (int j = 0; j < m; ++j) {
-                const Cached& c = cached[(size_t) (i0 + j)];
+                const int oj = ord[j];
+                const Cached& c = cached[(size_t) (i0 + oj)];
                 gate_up.w[j] = c.slot;
                 gate_up.x[j] = (const uint8_t*) xq_ + (size_t) c.row * xq_row;
                 gate_up.y[j] = g_ + (size_t) j * 2 * ff;
@@ -7397,7 +7418,7 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
                 up.y[j] = gate_up.y[j] + ff;
                 down.w[j] = c.slot + L.gu2();
                 down.x[j] = (const uint8_t*) q8_ + (size_t) j * q8_row;
-                down.y[j] = d_ + (size_t) ((i0 + j) % kSumRows) * e_row;
+                down.y[j] = d_ + (size_t) ((i0 + oj) % kSumRows) * e_row;
             }
             const int gu_rows = L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_;
             const bool one = m > 1 && kernels::native_mmvq_slots((int) L.gu_type, gate_up, m, n_embd_, gu_rows, st_);
@@ -7410,18 +7431,25 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
                     kernels::native_mmvq((int) L.u_type, up.w[j], up.x[j], up.y[j], n_embd_, n_ff_exp_, 1, st_);
             }
             ExpertScales es = expert_scales(L);
-            for (int j = 0; j < m && (es.gate || es.up); ++j) es.e[j] = cached[(size_t) (i0 + j)].e;
+            for (int j = 0; j < m && (es.gate || es.up); ++j) es.e[j] = cached[(size_t) (i0 + ord[j])].e;
+            bool fused_q8 = false;
             if (situ_beta_ > 0) situ_rows(g_, h_, n_ff_exp_, m, situ_beta_, situ_lb_, st_, nullptr, &es);
             else if (gelu_) geglu_rows(g_, h_, n_ff_exp_, m, st_, &es);
+#if !defined(STRATA_GPU_METAL)
+            else if (swiglu_q8_ && (n_ff_exp_ % 32 == 0)) {
+                swiglu_clamp_q8_rows(g_, q8_, n_ff_exp_, m, limit, st_, &es);
+                fused_q8 = true;
+            }
+#endif
             else swiglu_clamp_rows(g_, h_, n_ff_exp_, m, limit, st_, &es);
-            kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_, m, st_);
+            if (!fused_q8) kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_, m, st_);
             if (!(m > 1 && kernels::native_mmvq_slots((int) L.d_type, down, m, n_ff_exp_, n_embd_, st_)))
                 for (int j = 0; j < m; ++j)
                     kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_exp_, n_embd_, 1, st_);
             for (int j = 0; j < m; ++j) {
                 const Cached& c = cached[(size_t) (i0 + j)];
                 const int k = (i0 + j) % kSumRows;
-                sum.x[k] = down.y[j];
+                sum.x[k] = d_ + (size_t) k * e_row;
                 sum.acc[k] = fo_ + (size_t) c.row * e_row;
                 sum.w[k] = c.w;
                 if (k == kSumRows - 1 || i0 + j == n_cached - 1) add_scaled(sum, k + 1, n_embd_, st_);
