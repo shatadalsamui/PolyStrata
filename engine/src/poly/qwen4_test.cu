@@ -835,14 +835,18 @@ void test_gr_i8_bits(std::mt19937& rng, cudaStream_t st) {
     check_eq("gr_norm_quant f32", dxn_ref, dxn_fus, hr_in.size() * 4);
     check_eq("gr_norm_quant i8m", dxq_ref, dxq_fus, xq_gr_bytes);
 
-    // 2. q4_gr_write_norm_quant (xq_is_i8=true)
+    // 2. q4_gr_write_norm_quant (xq_is_i8=true + r_copy)
+    float* dr_copy = nullptr;
+    ck(cudaMalloc(&dr_copy, hr_in.size() * 4), "i8 r_copy");
     q4_gr_write_norm_quant(dres, dr_in, dw, dr_ref, dxn_ref, nullptr, n_embd, hc, 1e-6f, rows, st, false);
     strata::kernels::gemm_iq_i8_quantize(dxn_ref, nullptr, d, rows, d, dxq_ref, st);
-    q4_gr_write_norm_quant(dres, dr_in, dw, dr_fus, dxn_fus, dxq_fus, n_embd, hc, 1e-6f, rows, st, true);
+    q4_gr_write_norm_quant(dres, dr_in, dw, dr_fus, dxn_fus, dxq_fus, n_embd, hc, 1e-6f, rows, st, true, dr_copy);
     ck(cudaStreamSynchronize(st), "i8 sync 2");
     check_eq("gr_write_norm_quant res", dr_ref, dr_fus, hr_in.size() * 4);
+    check_eq("gr_write_norm_quant r_copy", dr_ref, dr_copy, hr_in.size() * 4);
     check_eq("gr_write_norm_quant xn", dxn_ref, dxn_fus, hr_in.size() * 4);
     check_eq("gr_write_norm_quant i8m", dxq_ref, dxq_fus, xq_gr_bytes);
+    cudaFree(dr_copy);
 
     // 3. q4_gr_gate_mean_quant (xq_is_i8=true)
     q4_gr_gate_mean_quant(dxn_ref, dg, dout_ref, nullptr, n_embd, hc, rows, st, false);
@@ -928,6 +932,34 @@ void test_gr_fused_gemv_and_swiglu(std::mt19937& rng, cudaStream_t st) {
         }
         return buf;
     };
+    auto make_q5_k = [&](int n_in, int n_out) {
+        const size_t nb = (size_t) n_out * (size_t) (n_in / 256);
+        std::vector<uint8_t> buf(nb * 176);
+        std::uniform_int_distribution<int> bd(0, 255);
+        std::uniform_real_distribution<float> sd(0.005f, 0.02f);
+        for (size_t b = 0; b < nb; ++b) {
+            uint8_t* p = buf.data() + b * 176;
+            for (int i = 4; i < 176; ++i) p[i] = (uint8_t) bd(rng);
+            __half h0 = __float2half(sd(rng)), h1 = __float2half(sd(rng));
+            std::memcpy(p + 0, &h0, 2);
+            std::memcpy(p + 2, &h1, 2);
+        }
+        return buf;
+    };
+    auto make_q4_k = [&](int n_in, int n_out) {
+        const size_t nb = (size_t) n_out * (size_t) (n_in / 256);
+        std::vector<uint8_t> buf(nb * 144);
+        std::uniform_int_distribution<int> bd(0, 255);
+        std::uniform_real_distribution<float> sd(0.005f, 0.02f);
+        for (size_t b = 0; b < nb; ++b) {
+            uint8_t* p = buf.data() + b * 144;
+            for (int i = 4; i < 144; ++i) p[i] = (uint8_t) bd(rng);
+            __half h0 = __float2half(sd(rng)), h1 = __float2half(sd(rng));
+            std::memcpy(p + 0, &h0, 2);
+            std::memcpy(p + 2, &h1, 2);
+        }
+        return buf;
+    };
     auto make_bf16 = [&](int n_in, int n_out) {
         auto f = rand_vec((size_t) n_in * (size_t) n_out, rng, 0.25f);
         std::vector<uint16_t> out(f.size());
@@ -972,8 +1004,8 @@ void test_gr_fused_gemv_and_swiglu(std::mt19937& rng, cudaStream_t st) {
             ck(cudaMemcpy(d_xn, xn.data(), xn.size() * 4, cudaMemcpyHostToDevice), "c");
             strata::kernels::native_quantize_q8_1(d_xn, d_xnq, hc_dim, rows, st);
 
-            // Test down_inject: Q8_0 (8), Q6_K (14), BF16 (30)
-            for (int wt : {8, 14, 30}) {
+            // Test down_inject: Q8_0 (8), Q4_K (12), Q5_K (13), Q6_K (14), BF16 (30)
+            for (int wt : {8, 12, 13, 14, 30}) {
                 const int n_out = hc_lr + hc;
                 void* dw = nullptr;
                 if (wt == 8) {
@@ -981,11 +1013,12 @@ void test_gr_fused_gemv_and_swiglu(std::mt19937& rng, cudaStream_t st) {
                     ck(cudaMalloc(&dw, b.size()), "m");
                     ck(cudaMemcpy(dw, b.data(), b.size(), cudaMemcpyHostToDevice), "c");
                     strata::kernels::native_mmvq(8, dw, d_xnq, d_li, hc_dim, n_out, rows, st);
-                } else if (wt == 14) {
-                    auto b = make_q6_k(hc_dim, n_out);
+                } else if (wt == 12 || wt == 13 || wt == 14) {
+                    auto b = wt == 12 ? make_q4_k(hc_dim, n_out) :
+                             wt == 13 ? make_q5_k(hc_dim, n_out) : make_q6_k(hc_dim, n_out);
                     ck(cudaMalloc(&dw, b.size()), "m");
                     ck(cudaMemcpy(dw, b.data(), b.size(), cudaMemcpyHostToDevice), "c");
-                    strata::kernels::native_mmvq(14, dw, d_xnq, d_li, hc_dim, n_out, rows, st);
+                    strata::kernels::native_mmvq(wt, dw, d_xnq, d_li, hc_dim, n_out, rows, st);
                 } else {
                     auto b = make_bf16(hc_dim, n_out);
                     ck(cudaMalloc(&dw, b.size() * 2), "m");
@@ -1026,15 +1059,16 @@ void test_gr_fused_gemv_and_swiglu(std::mt19937& rng, cudaStream_t st) {
                 cudaFree(dw);
             }
 
-            // Test up + gate_mean + Q8_1: Q6_K (14, hc_lr=256 only), Q8_0 (8), BF16 (30)
-            for (int wt : {14, 8, 30}) {
-                if (wt == 14 && (hc_lr % 256) != 0) continue;
+            // Test up + gate_mean + Q8_1: Q4_K (12), Q5_K (13), Q6_K (14) [hc_lr=256 only], Q8_0 (8), BF16 (30)
+            for (int wt : {12, 13, 14, 8, 30}) {
+                if ((wt == 12 || wt == 13 || wt == 14) && (hc_lr % 256) != 0) continue;
                 void* dw = nullptr;
-                if (wt == 14) {
-                    auto b = make_q6_k(hc_lr, hc_dim);
+                if (wt == 12 || wt == 13 || wt == 14) {
+                    auto b = wt == 12 ? make_q4_k(hc_lr, hc_dim) :
+                             wt == 13 ? make_q5_k(hc_lr, hc_dim) : make_q6_k(hc_lr, hc_dim);
                     ck(cudaMalloc(&dw, b.size()), "m");
                     ck(cudaMemcpy(dw, b.data(), b.size(), cudaMemcpyHostToDevice), "c");
-                    strata::kernels::native_mmvq(14, dw, d_loq_fus, d_gate, hc_lr, hc_dim, rows, st);
+                    strata::kernels::native_mmvq(wt, dw, d_loq_fus, d_gate, hc_lr, hc_dim, rows, st);
                 } else if (wt == 8) {
                     auto b = make_q8_0(hc_lr, hc_dim);
                     ck(cudaMalloc(&dw, b.size()), "m");
@@ -1080,7 +1114,7 @@ void test_gr_fused_gemv_and_swiglu(std::mt19937& rng, cudaStream_t st) {
         }
     }
     cudaFree(d_cnt);
-    std::printf("PASS gr_fused_gemv_and_swiglu (Q8_0/Q6_K/BF16, hc_lr=256/320, rows=1/3/8 + bitwise Q8_1)\n");
+    std::printf("PASS gr_fused_gemv_and_swiglu (Q8_0/Q4_K/Q5_K/Q6_K/BF16, hc_lr=256/320, rows=1/3/8 + bitwise Q8_1)\n");
 }
 
 void test_moe_combine_gr_write(std::mt19937& rng, cudaStream_t st) {

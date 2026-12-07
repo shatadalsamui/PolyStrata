@@ -16,8 +16,10 @@
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace strata::poly {
 namespace {
@@ -104,8 +106,27 @@ static_assert(sizeof(Q6KB) == 210 && alignof(Q6KB) == 2 && offsetof(Q6KB, qh) ==
               offsetof(Q6KB, scales) == 192 && offsetof(Q6KB, d) == 208, "q6_k block");
 
 constexpr int kTypeQ8_0_Id = 8;
+constexpr int kTypeQ4_K_Id = 12;
+constexpr int kTypeQ5_K_Id = 13;
 constexpr int kTypeQ6_K_Id = 14;
 constexpr int kTypeBF16_Id = 30;
+
+struct Q5KB {  // GGUF Q5_K block (176 bytes, 2-byte aligned)
+    uint16_t dm[2];
+    uint8_t scales[12];
+    uint8_t qh[32];
+    uint8_t qs[128];
+};
+static_assert(sizeof(Q5KB) == 176 && alignof(Q5KB) == 2 && offsetof(Q5KB, scales) == 4 &&
+              offsetof(Q5KB, qh) == 16 && offsetof(Q5KB, qs) == 48, "q5_k block");
+
+struct Q4KB {  // GGUF Q4_K block (144 bytes, 2-byte aligned)
+    uint16_t dm[2];
+    uint8_t scales[12];
+    uint8_t qs[128];
+};
+static_assert(sizeof(Q4KB) == 144 && alignof(Q4KB) == 2 && offsetof(Q4KB, scales) == 4 &&
+              offsetof(Q4KB, qs) == 16, "q4_k block");
 
 __device__ __forceinline__ int load_int_b2(const void* x, int i32) {
     const uint16_t* x16 = reinterpret_cast<const uint16_t*>(x);
@@ -170,7 +191,7 @@ __global__ void __launch_bounds__(256)
 q4_gr_norm_kernel(float* r, const float* block_out,
                   const float* prev_inject, const float* __restrict__ w_norm,
                   float* xn, void* xq,
-                  int n_embd, int hc, int rows, float eps) {
+                  int n_embd, int hc, int rows, float eps, float* r_copy) {
     pdl_trigger();
     pdl_wait();
     __shared__ float part[8];
@@ -201,6 +222,7 @@ q4_gr_norm_kernel(float* r, const float* block_out,
             if constexpr (WRITE_PREV) {
                 v = fmaf(bo[i], gw, v);
                 r_row[i] = v;
+                if (r_copy != nullptr) r_copy[(size_t) b * n_embd + i] = v;
             }
             cached[k] = v;
             ss = fmaf(v, v, ss);
@@ -232,6 +254,7 @@ q4_gr_norm_kernel(float* r, const float* block_out,
         if constexpr (WRITE_PREV) {
             v = fmaf(bo[i], gw, v);
             r_row[i] = v;
+            if (r_copy != nullptr) r_copy[(size_t) b * n_embd + i] = v;
         }
         ss = fmaf(v, v, ss);
     }
@@ -1806,6 +1829,102 @@ q4_gr_down_q6k_kernel(const Q6KB* __restrict__ w, const QB* xn_xq,
     gr_down_epilogue<MAX_T, QUANT>(acc, r, hc_lr, hc, rows, lo, lo_xq, inject, q8_cnt);
 }
 
+template <bool IS_Q5>
+struct Q45Traits {
+    using Block = std::conditional_t<IS_Q5, Q5KB, Q4KB>;
+    __device__ __forceinline__ static float dot_block(const Block* __restrict__ wb,
+                                                      int bq8_offset, int q4_lane,
+                                                      int u0a, int u1a, float d8a,
+                                                      int u0b, int u1b, float d8b) {
+        const int vl0 = load_int_b2(wb->qs, 4 * bq8_offset + q4_lane);
+        const int vl1 = load_int_b2(wb->qs, 4 * bq8_offset + q4_lane + 4);
+        int vh0 = 0, vh1 = 0;
+        if constexpr (IS_Q5) {
+            vh0 = load_int_b2(wb->qh, q4_lane) >> bq8_offset;
+            vh1 = load_int_b2(wb->qh, q4_lane + 4) >> bq8_offset;
+        }
+        const uint16_t* sc16 = reinterpret_cast<const uint16_t*>(wb->scales);
+        const int j = bq8_offset >> 1;
+        const int jm = j & 1;
+        const uint32_t s0 = sc16[jm];
+        const uint32_t s2 = sc16[jm + 2];
+        const uint32_t s4 = sc16[jm + 4];
+        const uint32_t hi = uint32_t(-int32_t(j >= 2));
+        uint16_t aux[2];
+        aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+        aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+        const uint8_t* sc = reinterpret_cast<const uint8_t*>(aux);
+        const uint8_t* m = sc + 2;
+
+        float sumf_d = 0.0f;
+        float sumf_m = 0.0f;
+        {
+            const int v0i = (vl0 & 0x0f0f0f0f) | (IS_Q5 ? ((vh0 << 4) & 0x10101010) : 0);
+            const int v1i = (vl1 & 0x0f0f0f0f) | (IS_Q5 ? ((vh1 << 4) & 0x10101010) : 0);
+            const int dot1 = STRATA_DP4A(v1i, u1a, STRATA_DP4A(v0i, u0a, 0));
+            const int dot2 = STRATA_DP4A(0x01010101, u1a, STRATA_DP4A(0x01010101, u0a, 0));
+            sumf_d += d8a * (dot1 * sc[0]);
+            sumf_m += d8a * (dot2 * m[0]);
+        }
+        {
+            const int v0i = ((vl0 >> 4) & 0x0f0f0f0f) | (IS_Q5 ? (((vh0 >> 1) << 4) & 0x10101010) : 0);
+            const int v1i = ((vl1 >> 4) & 0x0f0f0f0f) | (IS_Q5 ? (((vh1 >> 1) << 4) & 0x10101010) : 0);
+            const int dot1 = STRATA_DP4A(v1i, u1b, STRATA_DP4A(v0i, u0b, 0));
+            const int dot2 = STRATA_DP4A(0x01010101, u1b, STRATA_DP4A(0x01010101, u0b, 0));
+            sumf_d += d8b * (dot1 * sc[1]);
+            sumf_m += d8b * (dot2 * m[1]);
+        }
+        half2 dm;
+        const int dm_bits = load_int_b2(wb, 0);
+        std::memcpy(&dm, &dm_bits, 4);
+        const float2 dmf = __half22float2(dm);
+        return dmf.x * sumf_d - dmf.y * sumf_m;
+    }
+};
+
+template <bool IS_Q5, int MAX_T, bool QUANT>
+__global__ void __launch_bounds__(128)
+q4_gr_down_q45k_kernel(const typename Q45Traits<IS_Q5>::Block* __restrict__ w, const QB* xn_xq,
+                       float* lo, QB* lo_xq,
+                       float* inject, unsigned* q8_cnt,
+                       int hc_dim, int hc_lr, int hc, int rows) {
+    pdl_trigger();
+    pdl_wait();
+    using Block = typename Q45Traits<IS_Q5>::Block;
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int nb256 = hc_dim >> 8;
+    const int nb_q8 = hc_dim >> 5;
+    const int ip = tid & 15;
+    const int bq8_offset = 2 * (ip >> 2);
+    const int q4_lane = ip & 3;
+    const Block* wrow = w + (size_t) r * nb256;
+
+    float acc[MAX_T];
+#pragma unroll
+    for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
+
+    for (int kbx = tid >> 4; kbx < nb256; kbx += 8) {
+        const Block* wb = wrow + kbx;
+        const int b0 = (kbx << 3) + bq8_offset;
+        const int b1 = b0 + 1;
+#pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            if (t < rows) {
+                const QB* xb0 = xn_xq + (size_t) t * nb_q8 + b0;
+                const QB* xb1 = xn_xq + (size_t) t * nb_q8 + b1;
+                const int* q8a = reinterpret_cast<const int*>(xb0->qs) + q4_lane;
+                const int* q8b = reinterpret_cast<const int*>(xb1->qs) + q4_lane;
+                acc[t] += Q45Traits<IS_Q5>::dot_block(
+                    wb, bq8_offset, q4_lane,
+                    q8a[0], q8a[4], __low2float(xb0->ds),
+                    q8b[0], q8b[4], __low2float(xb1->ds));
+            }
+        }
+    }
+    gr_down_epilogue<MAX_T, QUANT>(acc, r, hc_lr, hc, rows, lo, lo_xq, inject, q8_cnt);
+}
+
 template <int MAX_T, bool QUANT>
 __global__ void __launch_bounds__(128)
 q4_gr_down_bf16_kernel(const uint16_t* __restrict__ w, const float* xn_f32,
@@ -1872,6 +1991,85 @@ __device__ __forceinline__ void gr_up_quant_tail(float* __restrict__ mixed, QB* 
             q8_put(mixed_xq + (size_t) t * (n_embd >> 5), g0 + lane, y);
         }
     }
+}
+
+template <bool IS_Q5, int MAX_T, bool QUANT>
+__global__ void __launch_bounds__(128)
+q4_gr_up_q45k_kernel(const typename Q45Traits<IS_Q5>::Block* __restrict__ w_up, const QB* lo_xq,
+                     const float* xn, float* mixed, QB* mixed_xq,
+                     unsigned* q8_cnt, int n_embd, int hc, int hc_lr, int rows) {
+    pdl_trigger();
+    pdl_wait();
+    using Block = typename Q45Traits<IS_Q5>::Block;
+    __shared__ int s_u[MAX_T][16 * 8];
+    __shared__ float s_d8[MAX_T][16];
+
+    const int d0 = blockIdx.x << 2;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d = d0 + warp;
+    const int nb_q8 = hc_lr >> 5;
+    const int nb256 = hc_lr >> 8;
+
+    const int total_u = rows * nb_q8 * 8;
+    for (int i = tid; i < total_u; i += 128) {
+        const int u_per = nb_q8 * 8;
+        const int t = i / u_per;
+        const int rem = i - t * u_per;
+        const int b = rem >> 3;
+        const int q = rem & 7;
+        const QB* xb = lo_xq + (size_t) t * nb_q8 + b;
+        s_u[t][rem] = reinterpret_cast<const int*>(xb->qs)[q];
+        if (q == 0) s_d8[t][b] = __low2float(xb->ds);
+    }
+    __syncthreads();
+
+    const int ip = lane & 15;
+    const int bq8_offset = 2 * (ip >> 2);
+    const int q4_lane = ip & 3;
+
+    float mix_lane = 0.0f;
+    for (int c = 0; c < hc; ++c) {
+        const size_t wrow = (size_t) c * n_embd + (size_t) d;
+        float acc[MAX_T];
+#pragma unroll
+        for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
+        for (int kbx = lane >> 4; kbx < nb256; kbx += 2) {
+            const Block* wb = w_up + wrow * nb256 + kbx;
+            const int b0 = (kbx << 3) + bq8_offset;
+            const int b1 = b0 + 1;
+#pragma unroll
+            for (int t = 0; t < MAX_T; ++t) {
+                if (t < rows) {
+                    const int u0a = s_u[t][(b0 << 3) + q4_lane];
+                    const int u1a = s_u[t][(b0 << 3) + q4_lane + 4];
+                    const int u0b = s_u[t][(b1 << 3) + q4_lane];
+                    const int u1b = s_u[t][(b1 << 3) + q4_lane + 4];
+                    acc[t] += Q45Traits<IS_Q5>::dot_block(
+                        wb, bq8_offset, q4_lane,
+                        u0a, u1a, s_d8[t][b0],
+                        u0b, u1b, s_d8[t][b1]);
+                }
+            }
+        }
+        float g_mine = 0.0f;
+#pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            if (t < rows) {
+                const float gt = warp_sum(acc[t]);
+                if (lane == t) g_mine = gt;
+            }
+        }
+        if (lane < rows) {
+            const float xv = xn[((size_t) lane * hc + c) * n_embd + (size_t) d];
+            mix_lane = fmaf(xv, q4_sigmoid(g_mine), mix_lane);
+        }
+    }
+    if (lane < rows) {
+        mixed[(size_t) lane * n_embd + (size_t) d] = mix_lane * (1.0f / float(hc));
+    }
+    gr_up_quant_tail<QUANT>(mixed, mixed_xq, q8_cnt, d0, n_embd, rows);
 }
 
 template <int MAX_T, bool QUANT>
@@ -2170,15 +2368,15 @@ void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
     if (xq && xq_is_i8) {
         launch_pdl(q4_gr_norm_kernel<false, kQI8M>, dim3(rows * hc), dim3(256), 0, cs(stream),
                    const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, xq,
-                   n_embd, hc, rows, eps);
+                   n_embd, hc, rows, eps, (float*) nullptr);
     } else if (xq) {
         launch_pdl(q4_gr_norm_kernel<false, kQQ8_1>, dim3(rows * hc), dim3(256), 0, cs(stream),
                    const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, xq,
-                   n_embd, hc, rows, eps);
+                   n_embd, hc, rows, eps, (float*) nullptr);
     } else {
         launch_pdl(q4_gr_norm_kernel<false, kQNone>, dim3(rows * hc), dim3(256), 0, cs(stream),
                    const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (void*) nullptr,
-                   n_embd, hc, rows, eps);
+                   n_embd, hc, rows, eps, (float*) nullptr);
     }
     launched("q4_gr_norm_quant");
 }
@@ -2192,19 +2390,20 @@ void q4_gr_write(float* r, const float* block_out, const float* inject,
 
 void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_inject,
                             const float* w_norm, float* xn, void* xq,
-                            int n_embd, int hc, int rows, float eps, void* stream, bool xq_is_i8) {
+                            int n_embd, int hc, int rows, float eps, void* stream, bool xq_is_i8,
+                            float* r_copy) {
     if (rows <= 0) return;
     if (xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_write_norm_quant: quantized path requires n_embd % 32 == 0");
     if (xq && xq_is_i8) {
         launch_pdl(q4_gr_norm_kernel<true, kQI8M>, dim3(rows * hc), dim3(256), 0, cs(stream),
-                   r, block_out, prev_inject, w_norm, xn, xq, n_embd, hc, rows, eps);
+                   r, block_out, prev_inject, w_norm, xn, xq, n_embd, hc, rows, eps, r_copy);
     } else if (xq) {
         launch_pdl(q4_gr_norm_kernel<true, kQQ8_1>, dim3(rows * hc), dim3(256), 0, cs(stream),
-                   r, block_out, prev_inject, w_norm, xn, xq, n_embd, hc, rows, eps);
+                   r, block_out, prev_inject, w_norm, xn, xq, n_embd, hc, rows, eps, r_copy);
     } else {
         launch_pdl(q4_gr_norm_kernel<true, kQNone>, dim3(rows * hc), dim3(256), 0, cs(stream),
-                   r, block_out, prev_inject, w_norm, xn, (void*) nullptr, n_embd, hc, rows, eps);
+                   r, block_out, prev_inject, w_norm, xn, (void*) nullptr, n_embd, hc, rows, eps, r_copy);
     }
     launched("q4_gr_write_norm_quant");
 }
@@ -2601,6 +2800,30 @@ void launch_gr_up_bf16(const void* w_up, const float* lo_f32, const float* xn, f
                    (const uint16_t*) w_up, lo_f32, xn, mixed, (QB*) nullptr, (unsigned*) nullptr, n_embd, hc, hc_lr, rows);
 }
 
+template <bool IS_Q5, int MAX_T>
+void launch_gr_down_q45k(const void* w, const void* xn_xq, float* lo, void* lo_xq, float* inject, unsigned* q8_cnt,
+                         int n_out, int hc_dim, int hc_lr, int hc, int rows, void* stream) {
+    using Block = typename Q45Traits<IS_Q5>::Block;
+    if (lo_xq)
+        launch_pdl(q4_gr_down_q45k_kernel<IS_Q5, MAX_T, true>, dim3(n_out), dim3(128), 0, cs(stream),
+                   (const Block*) w, (const QB*) xn_xq, lo, (QB*) lo_xq, inject, q8_cnt, hc_dim, hc_lr, hc, rows);
+    else
+        launch_pdl(q4_gr_down_q45k_kernel<IS_Q5, MAX_T, false>, dim3(n_out), dim3(128), 0, cs(stream),
+                   (const Block*) w, (const QB*) xn_xq, lo, (QB*) nullptr, inject, (unsigned*) nullptr, hc_dim, hc_lr, hc, rows);
+}
+
+template <bool IS_Q5, int MAX_T>
+void launch_gr_up_q45k(const void* w_up, const void* lo_xq, const float* xn, float* mixed, void* mixed_xq,
+                       unsigned* q8_cnt, int blocks, int n_embd, int hc, int hc_lr, int rows, void* stream) {
+    using Block = typename Q45Traits<IS_Q5>::Block;
+    if (mixed_xq)
+        launch_pdl(q4_gr_up_q45k_kernel<IS_Q5, MAX_T, true>, dim3(blocks), dim3(128), 0, cs(stream),
+                   (const Block*) w_up, (const QB*) lo_xq, xn, mixed, (QB*) mixed_xq, q8_cnt, n_embd, hc, hc_lr, rows);
+    else
+        launch_pdl(q4_gr_up_q45k_kernel<IS_Q5, MAX_T, false>, dim3(blocks), dim3(128), 0, cs(stream),
+                   (const Block*) w_up, (const QB*) lo_xq, xn, mixed, (QB*) nullptr, (unsigned*) nullptr, n_embd, hc, hc_lr, rows);
+}
+
 bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const float* xn_f32,
                            float* lo, void* lo_xq, float* inject, unsigned* q8_cnt,
                            int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream) {
@@ -2624,6 +2847,19 @@ bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const f
         else if (rows <= 4) launch_gr_down_q6k<4>(w, xn_xq, lo, lo_xq, inject, q8_cnt, n_out, hc_dim, hc_lr, hc, rows, stream);
         else launch_gr_down_q6k<8>(w, xn_xq, lo, lo_xq, inject, q8_cnt, n_out, hc_dim, hc_lr, hc, rows, stream);
         launched("q4_gr_down_q6k");
+        return true;
+    }
+    if (w_type == kTypeQ5_K_Id || w_type == kTypeQ4_K_Id) {
+        if (!xn_xq || (hc_dim % 256) != 0) return false;
+        auto go = [&](auto tag) {
+            constexpr bool IS_Q5 = decltype(tag)::value;
+            if (rows == 1) launch_gr_down_q45k<IS_Q5, 1>(w, xn_xq, lo, lo_xq, inject, q8_cnt, n_out, hc_dim, hc_lr, hc, rows, stream);
+            else if (rows <= 2) launch_gr_down_q45k<IS_Q5, 2>(w, xn_xq, lo, lo_xq, inject, q8_cnt, n_out, hc_dim, hc_lr, hc, rows, stream);
+            else if (rows <= 4) launch_gr_down_q45k<IS_Q5, 4>(w, xn_xq, lo, lo_xq, inject, q8_cnt, n_out, hc_dim, hc_lr, hc, rows, stream);
+            else launch_gr_down_q45k<IS_Q5, 8>(w, xn_xq, lo, lo_xq, inject, q8_cnt, n_out, hc_dim, hc_lr, hc, rows, stream);
+        };
+        if (w_type == kTypeQ5_K_Id) { go(std::true_type{}); launched("q4_gr_down_q5k"); }
+        else { go(std::false_type{}); launched("q4_gr_down_q4k"); }
         return true;
     }
     if (w_type == kTypeBF16_Id) {
@@ -2662,6 +2898,19 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
         else if (rows <= 4) launch_gr_up_q8<4>(w_up, lo_xq, xn, mixed, mixed_xq, q8_cnt, blocks, n_embd, hc, hc_lr, rows, stream);
         else launch_gr_up_q8<8>(w_up, lo_xq, xn, mixed, mixed_xq, q8_cnt, blocks, n_embd, hc, hc_lr, rows, stream);
         launched("q4_gr_up_q8");
+        return true;
+    }
+    if (w_type == kTypeQ5_K_Id || w_type == kTypeQ4_K_Id) {
+        if (!lo_xq || (hc_lr % 256) != 0) return false;
+        auto go = [&](auto tag) {
+            constexpr bool IS_Q5 = decltype(tag)::value;
+            if (rows == 1) launch_gr_up_q45k<IS_Q5, 1>(w_up, lo_xq, xn, mixed, mixed_xq, q8_cnt, blocks, n_embd, hc, hc_lr, rows, stream);
+            else if (rows <= 2) launch_gr_up_q45k<IS_Q5, 2>(w_up, lo_xq, xn, mixed, mixed_xq, q8_cnt, blocks, n_embd, hc, hc_lr, rows, stream);
+            else if (rows <= 4) launch_gr_up_q45k<IS_Q5, 4>(w_up, lo_xq, xn, mixed, mixed_xq, q8_cnt, blocks, n_embd, hc, hc_lr, rows, stream);
+            else launch_gr_up_q45k<IS_Q5, 8>(w_up, lo_xq, xn, mixed, mixed_xq, q8_cnt, blocks, n_embd, hc, hc_lr, rows, stream);
+        };
+        if (w_type == kTypeQ5_K_Id) { go(std::true_type{}); launched("q4_gr_up_q5k"); }
+        else { go(std::false_type{}); launched("q4_gr_up_q4k"); }
         return true;
     }
     if (w_type == kTypeBF16_Id) {

@@ -27,7 +27,8 @@ void q4_gr_write(float* r, const float* block_out, const float* inject,
 /// Updates r in place, writes xn [rows, hc * n_embd], and (when xq != nullptr) Q8_1 blocks of xn into xq.
 void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_inject,
                             const float* w_norm, float* xn, void* xq,
-                            int n_embd, int hc, int rows, float eps, void* stream, bool xq_is_i8 = false);
+                            int n_embd, int hc, int rows, float eps, void* stream, bool xq_is_i8 = false,
+                            float* r_copy = nullptr);
 
 /// Splits merged down+inject projection output [rows, hc_lr + hc] into:
 ///   lo[t, k]     = silu(in[t, k] / hc),   k in [0, hc_lr)

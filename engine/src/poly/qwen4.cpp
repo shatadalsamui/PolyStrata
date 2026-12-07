@@ -1481,7 +1481,7 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
 }
 
 void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
-                                float* out_mixed, void* out_xq, float* out_inj, int n) {
+                                float* out_mixed, void* out_xq, float* out_inj, int n, float* r_copy) {
     xn_i8_ = nullptr;
     xn_i8_n_ = 0;
     auto needs_q8 = [&](const Dev& d) {
@@ -1496,7 +1496,7 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
                             mqx_bytes_ >= Mmq::q8_bytes(n, hc_dim_);
     q4_gr_write_norm_quant(r_io, block_out, prev_inj, fp(w.norm), gr_xn_,
                            q_first_i8 ? mqx_ : (q_first ? q8_ : nullptr),
-                           n_embd_, hc_, n, rms_eps_, st_, q_first_i8);
+                           n_embd_, hc_, n, rms_eps_, st_, q_first_i8, r_copy);
     gr_finish(w, q_first, out_mixed, out_xq, out_inj, n, q_first_i8);
 }
 
@@ -3604,11 +3604,8 @@ void Qwen4::draft_step(int32_t token, int i) {
         if (draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
         if (moe(L, n_layer_, 1)) moe_add(1);
     }
-    q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, 1, st_);
-    // Save raw 4-stream residual for next chained draft step (i + 1)
-    copy2(r_, own, hc_dim_, nullptr, nullptr, 0, st_);
-    // Final MTP head collapses 4 streams via nextn.hc_head_* then projects via shared output.weight
-    gr_read(d_hc_head_, r_, xn_, xq_, nullptr, 1);
+    // Fuse post-FFN residual write, chained draft state copy (r_ -> own), and head HC norm into one launch
+    gr_read_after_write(d_hc_head_, r_, fo_, gr_inj_ffn_, xn_, xq_, nullptr, 1, own);
     if (head2_) return;   // pick_guess() scores the rows from xn_
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (mtp_head_q4_) {
