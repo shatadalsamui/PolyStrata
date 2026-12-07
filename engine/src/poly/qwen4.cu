@@ -1050,7 +1050,8 @@ q4_qsa_attend_split_kernel(const float* __restrict__ q, const uint16_t* __restri
                            float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
                            int n_chunks, int dim, int n_head, int n_kv, float scale, int ring) {
     static_assert(!G8 || G_MAX == 8, "G8 is the eight-head instance");
-    __shared__ __align__(16) float sq[G_MAX][256];
+    struct EmptySq {};
+    __shared__ __align__(16) std::conditional_t<G8, EmptySq, float[G_MAX][256]> sq;
     __shared__ float sp[G_MAX][kQsaChunk];
     __shared__ __align__(16) float spt[kQsaChunk][G_MAX];
     __shared__ int scell[kQsaChunk];
@@ -1076,8 +1077,10 @@ q4_qsa_attend_split_kernel(const float* __restrict__ q, const uint16_t* __restri
     }
 
     const float* q_base = q + ((size_t) qi * n_head + (size_t) kvh * G) * dim;
-    for (int i = tid; i < G * dim; i += 256) {
-        sq[i / dim][i % dim] = q_base[i];
+    if constexpr (!G8) {
+        for (int i = tid; i < G * dim; i += 256) {
+            sq[i / dim][i % dim] = q_base[i];
+        }
     }
     if (tid < kQsaChunk) {
         int cell = (tid < n_here) ? sel_ids[(size_t) qi * sel_cap + c0 + tid] : -1;
@@ -1090,10 +1093,14 @@ q4_qsa_attend_split_kernel(const float* __restrict__ q, const uint16_t* __restri
     if constexpr (G8) {
         float qr[8][8];
         const int d0 = lane * 8;
+        if (d0 < dim) {
 #pragma unroll
-        for (int h = 0; h < 8; ++h) {
-#pragma unroll
-            for (int j = 0; j < 8; ++j) qr[h][j] = (d0 < dim) ? sq[h][d0 + j] : 0.0f;
+            for (int h = 0; h < 8; ++h) {
+                const float4 qa = __ldg(reinterpret_cast<const float4*>(q_base + (size_t) h * dim + d0));
+                const float4 qb = __ldg(reinterpret_cast<const float4*>(q_base + (size_t) h * dim + d0 + 4));
+                qr[h][0] = qa.x; qr[h][1] = qa.y; qr[h][2] = qa.z; qr[h][3] = qa.w;
+                qr[h][4] = qb.x; qr[h][5] = qb.y; qr[h][6] = qb.z; qr[h][7] = qb.w;
+            }
         }
         const bool b16 = (lane & 16) != 0;
         const bool b8 = (lane & 8) != 0;
@@ -1249,8 +1256,8 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
     __shared__ float s_l[G_MAX];
     __shared__ float s_alpha[G_MAX];
 
-    const int kvh = blockIdx.x;
-    const int qi = blockIdx.y;
+    const int qi = blockIdx.x;
+    const int kvh = blockIdx.y;
     const int G = n_head / n_kv;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -2690,7 +2697,7 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
         q4_qsa_merge_kernel<<<dim3(n_head, rows), 256, 0, cs(stream)>>>(
             part_acc, part_m, part_l, out, n_chunks, dim, n_head);
     } else {
-        const dim3 blocks(n_kv, rows);
+        const dim3 blocks(rows, n_kv);
         if (G == 8 && g_qsa_g8 && dim <= 256) {
             if (is_q8)
                 q4_qsa_attend_batch_kernel<true, 8, true><<<blocks, 256, 0, cs(stream)>>>(
