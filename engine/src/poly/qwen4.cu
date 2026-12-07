@@ -129,6 +129,35 @@ __device__ __forceinline__ void q8_put(QB* row_q, int elem_idx, float xi) {
     if ((elem_idx & 31) == 0) row_q[elem_idx >> 5].ds = strata::kernels::q8_1_ds(d, sum);
 }
 
+constexpr int kQNone = 0, kQQ8_1 = 1, kQI8M = 2;
+
+// Quantizes 32 consecutive values held by a full warp into i8_mma's planar layout ([rows, K] int8 + [rows, K/32] d + ds),
+// bit-for-bit identical to i8m_quantize_kernel.
+__device__ __forceinline__ void i8m_put(float xi, size_t elem_off, size_t blk_off,
+                                        void* __restrict__ i8_xq, size_t total_blks) {
+    const int lane = threadIdx.x & 31;
+    float amax = fabsf(xi);
+#pragma unroll
+    for (int o = WARP / 2; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, WARP));
+    const float d_inv = 127.0f / amax;
+    const int code = amax == 0.0f ? 0 : (int) roundf(xi * d_inv);
+    int sum = code;
+#pragma unroll
+    for (int o = WARP / 2; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o, WARP);
+    uint32_t w = (uint32_t) (code & 255) << (8 * (lane & 3));
+    w |= __shfl_xor_sync(0xffffffffu, w, 1, WARP);
+    w |= __shfl_xor_sync(0xffffffffu, w, 2, WARP);
+    uint32_t* q = reinterpret_cast<uint32_t*>(i8_xq);
+    if ((lane & 3) == 0) q[(elem_off >> 2) + (lane >> 2)] = w;
+    if (lane == 0) {
+        float* d = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(i8_xq) + total_blks * 32u);
+        float* ds = d + total_blks;
+        const float scale = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+        d[blk_off] = scale;
+        ds[blk_off] = scale * (float) sum;
+    }
+}
+
 __device__ __forceinline__ float* snap_of(float* snap, size_t stride, unsigned snaps, int row) {
     if (!snap || !(snaps & (1u << row))) return nullptr;
     return snap + size_t(__popc(snaps & ((1u << row) - 1u))) * stride;
@@ -136,12 +165,12 @@ __device__ __forceinline__ float* snap_of(float* snap, size_t stride, unsigned s
 
 // ---- 1. Fused Gated Residual Kernels ----
 
-template <bool WRITE_PREV, bool QUANT>
+template <bool WRITE_PREV, int QMODE>
 __global__ void __launch_bounds__(256)
 q4_gr_norm_kernel(float* r, const float* block_out,
                   const float* prev_inject, const float* __restrict__ w_norm,
-                  float* xn, QB* xq,
-                  int n_embd, int hc, float eps) {
+                  float* xn, void* xq,
+                  int n_embd, int hc, int rows, float eps) {
     pdl_trigger();
     pdl_wait();
     __shared__ float part[8];
@@ -179,14 +208,21 @@ q4_gr_norm_kernel(float* r, const float* block_out,
         const float total_ss = block_sum_256(ss, part);
         const float inv = rsqrtf(total_ss / float(n_embd) + eps);
         QB* q_base = nullptr;
-        if constexpr (QUANT) {
-            q_base = xq + ((size_t) t * hc + c) * (n_embd >> 5);
+        const size_t nb_row = (size_t) (n_embd >> 5);
+        const size_t total_blks = (size_t) rows * (size_t) hc * nb_row;
+        const int warp = tid >> 5;
+        if constexpr (QMODE == kQQ8_1) {
+            q_base = reinterpret_cast<QB*>(xq) + ((size_t) t * hc + c) * nb_row;
         }
         k = 0;
         for (int i = tid; i < n_embd; i += 256, ++k) {
             const float xi = cached[k] * inv * __ldg(wn + i);
             xn_row[i] = xi;
-            if constexpr (QUANT) q8_put(q_base, i, xi);
+            if constexpr (QMODE == kQQ8_1) q8_put(q_base, i, xi);
+            else if constexpr (QMODE == kQI8M) {
+                const size_t blk = ((size_t) b * nb_row) + (size_t) k * 8u + (size_t) warp;
+                i8m_put(xi, blk * 32u, blk, xq, total_blks);
+            }
         }
         return;
     }
@@ -203,13 +239,20 @@ q4_gr_norm_kernel(float* r, const float* block_out,
     const float inv = rsqrtf(total_ss / float(n_embd) + eps);
 
     QB* q_base = nullptr;
-    if constexpr (QUANT) {
-        q_base = xq + ((size_t) t * hc + c) * (n_embd >> 5);
+    const size_t nb_row = (size_t) (n_embd >> 5);
+    const size_t total_blks = (size_t) rows * (size_t) hc * nb_row;
+    const int warp = tid >> 5;
+    if constexpr (QMODE == kQQ8_1) {
+        q_base = reinterpret_cast<QB*>(xq) + ((size_t) t * hc + c) * nb_row;
     }
-    for (int i = tid; i < n_embd; i += 256) {
+    for (int i = tid, k = 0; i < n_embd; i += 256, ++k) {
         const float xi = r_row[i] * inv * __ldg(wn + i);
         xn_row[i] = xi;
-        if constexpr (QUANT) q8_put(q_base, i, xi);
+        if constexpr (QMODE == kQQ8_1) q8_put(q_base, i, xi);
+        else if constexpr (QMODE == kQI8M) {
+            const size_t blk = ((size_t) b * nb_row) + (size_t) k * 8u + (size_t) warp;
+            i8m_put(xi, blk * 32u, blk, xq, total_blks);
+        }
     }
 }
 
@@ -256,20 +299,23 @@ q4_gr_silu_kernel(const float* __restrict__ in, float* __restrict__ lo, QB* __re
     }
 }
 
-template <bool QUANT, int HC_FIXED = 0>
+template <int QMODE, int HC_FIXED = 0>
 __global__ void __launch_bounds__(256)
 q4_gr_gate_mean_kernel(const float* __restrict__ xn, const float* __restrict__ gate,
-                       float* __restrict__ mixed, QB* __restrict__ mixed_xq,
-                       int n_embd, int hc) {
+                       float* __restrict__ mixed, void* __restrict__ mixed_xq,
+                       int n_embd, int hc, int rows) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
+    const int warp = tid >> 5;
     const int H = HC_FIXED > 0 ? HC_FIXED : hc;
     const float inv_hc = 1.0f / float(H);
     const size_t base = (size_t) t * H * n_embd;
     float* out = mixed + (size_t) t * n_embd;
-    QB* q_out = QUANT ? (mixed_xq + (size_t) t * (n_embd >> 5)) : nullptr;
+    const size_t nb_row = (size_t) (n_embd >> 5);
+    const size_t total_blks = (size_t) rows * nb_row;
+    QB* q_out = QMODE == kQQ8_1 ? (reinterpret_cast<QB*>(mixed_xq) + (size_t) t * nb_row) : nullptr;
 
-    for (int d = tid; d < n_embd; d += 256) {
+    for (int d = tid, k = 0; d < n_embd; d += 256, ++k) {
         float acc = 0.0f;
         if constexpr (HC_FIXED > 0) {
 #pragma unroll
@@ -285,7 +331,11 @@ q4_gr_gate_mean_kernel(const float* __restrict__ xn, const float* __restrict__ g
         }
         const float y = acc * inv_hc;
         out[d] = y;
-        if constexpr (QUANT) q8_put(q_out, d, y);
+        if constexpr (QMODE == kQQ8_1) q8_put(q_out, d, y);
+        else if constexpr (QMODE == kQI8M) {
+            const size_t blk = (size_t) t * nb_row + (size_t) k * 8u + (size_t) warp;
+            i8m_put(y, blk * 32u, blk, mixed_xq, total_blks);
+        }
     }
 }
 
@@ -2113,18 +2163,22 @@ q4_mul_sigmoid_q8_1_kernel(const float* att, const float* qg, QB* q8, int head_d
 // ---- Host Launch Wrappers ----
 
 void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
-                      int n_embd, int hc, int rows, float eps, void* stream) {
+                      int n_embd, int hc, int rows, float eps, void* stream, bool xq_is_i8) {
     if (rows <= 0) return;
     if (xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_norm_quant: quantized path requires n_embd % 32 == 0");
-    if (xq) {
-        launch_pdl(q4_gr_norm_kernel<false, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
-                   const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) xq,
-                   n_embd, hc, eps);
+    if (xq && xq_is_i8) {
+        launch_pdl(q4_gr_norm_kernel<false, kQI8M>, dim3(rows * hc), dim3(256), 0, cs(stream),
+                   const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, xq,
+                   n_embd, hc, rows, eps);
+    } else if (xq) {
+        launch_pdl(q4_gr_norm_kernel<false, kQQ8_1>, dim3(rows * hc), dim3(256), 0, cs(stream),
+                   const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, xq,
+                   n_embd, hc, rows, eps);
     } else {
-        launch_pdl(q4_gr_norm_kernel<false, false>, dim3(rows * hc), dim3(256), 0, cs(stream),
-                   const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) nullptr,
-                   n_embd, hc, eps);
+        launch_pdl(q4_gr_norm_kernel<false, kQNone>, dim3(rows * hc), dim3(256), 0, cs(stream),
+                   const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (void*) nullptr,
+                   n_embd, hc, rows, eps);
     }
     launched("q4_gr_norm_quant");
 }
@@ -2138,16 +2192,19 @@ void q4_gr_write(float* r, const float* block_out, const float* inject,
 
 void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_inject,
                             const float* w_norm, float* xn, void* xq,
-                            int n_embd, int hc, int rows, float eps, void* stream) {
+                            int n_embd, int hc, int rows, float eps, void* stream, bool xq_is_i8) {
     if (rows <= 0) return;
     if (xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_write_norm_quant: quantized path requires n_embd % 32 == 0");
-    if (xq) {
-        launch_pdl(q4_gr_norm_kernel<true, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
-                   r, block_out, prev_inject, w_norm, xn, (QB*) xq, n_embd, hc, eps);
+    if (xq && xq_is_i8) {
+        launch_pdl(q4_gr_norm_kernel<true, kQI8M>, dim3(rows * hc), dim3(256), 0, cs(stream),
+                   r, block_out, prev_inject, w_norm, xn, xq, n_embd, hc, rows, eps);
+    } else if (xq) {
+        launch_pdl(q4_gr_norm_kernel<true, kQQ8_1>, dim3(rows * hc), dim3(256), 0, cs(stream),
+                   r, block_out, prev_inject, w_norm, xn, xq, n_embd, hc, rows, eps);
     } else {
-        launch_pdl(q4_gr_norm_kernel<true, false>, dim3(rows * hc), dim3(256), 0, cs(stream),
-                   r, block_out, prev_inject, w_norm, xn, (QB*) nullptr, n_embd, hc, eps);
+        launch_pdl(q4_gr_norm_kernel<true, kQNone>, dim3(rows * hc), dim3(256), 0, cs(stream),
+                   r, block_out, prev_inject, w_norm, xn, (void*) nullptr, n_embd, hc, rows, eps);
     }
     launched("q4_gr_write_norm_quant");
 }
@@ -2176,20 +2233,25 @@ void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void*
 }
 
 void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, void* mixed_xq,
-                           int n_embd, int hc, int rows, void* stream) {
+                           int n_embd, int hc, int rows, void* stream, bool xq_is_i8) {
     if (rows <= 0) return;
     if (mixed_xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_gate_mean_quant: quantized path requires n_embd % 32 == 0");
-    if (mixed_xq) {
+    if (mixed_xq && xq_is_i8) {
         if (hc == 4)
-            q4_gr_gate_mean_kernel<true, 4><<<rows, 256, 0, cs(stream)>>>(xn, gate, mixed, (QB*) mixed_xq, n_embd, 4);
+            q4_gr_gate_mean_kernel<kQI8M, 4><<<rows, 256, 0, cs(stream)>>>(xn, gate, mixed, mixed_xq, n_embd, 4, rows);
         else
-            q4_gr_gate_mean_kernel<true, 0><<<rows, 256, 0, cs(stream)>>>(xn, gate, mixed, (QB*) mixed_xq, n_embd, hc);
+            q4_gr_gate_mean_kernel<kQI8M, 0><<<rows, 256, 0, cs(stream)>>>(xn, gate, mixed, mixed_xq, n_embd, hc, rows);
+    } else if (mixed_xq) {
+        if (hc == 4)
+            q4_gr_gate_mean_kernel<kQQ8_1, 4><<<rows, 256, 0, cs(stream)>>>(xn, gate, mixed, mixed_xq, n_embd, 4, rows);
+        else
+            q4_gr_gate_mean_kernel<kQQ8_1, 0><<<rows, 256, 0, cs(stream)>>>(xn, gate, mixed, mixed_xq, n_embd, hc, rows);
     } else {
         if (hc == 4)
-            q4_gr_gate_mean_kernel<false, 4><<<rows, 256, 0, cs(stream)>>>(xn, gate, mixed, nullptr, n_embd, 4);
+            q4_gr_gate_mean_kernel<kQNone, 4><<<rows, 256, 0, cs(stream)>>>(xn, gate, mixed, nullptr, n_embd, 4, rows);
         else
-            q4_gr_gate_mean_kernel<false, 0><<<rows, 256, 0, cs(stream)>>>(xn, gate, mixed, nullptr, n_embd, hc);
+            q4_gr_gate_mean_kernel<kQNone, 0><<<rows, 256, 0, cs(stream)>>>(xn, gate, mixed, nullptr, n_embd, hc, rows);
     }
     launched("q4_gr_gate_mean_quant");
 }

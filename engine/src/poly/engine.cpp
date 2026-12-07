@@ -4973,7 +4973,8 @@ void Engine::alloc() {
 
     const int q_max = std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), 256});
     xq_ = dmalloc(n * kernels::native_q8_1_bytes(n_embd_), "scratch");
-    q8_ = dmalloc(n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256), "scratch");
+    q8_bytes_ = n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256);
+    q8_ = dmalloc(q8_bytes_, "scratch");
 
     h_r_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");
     const size_t at_rows = (size_t) std::max(opt_.window, opt_.batch + 1);   // window()'s tokens, step()'s
@@ -5876,6 +5877,18 @@ void Engine::dbg(const char* name, int il, const float* dev, int n) {
 void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x) {
     lin_raw(w, x, y, n, xq, rows_per_x, false);
     if (w.scale != 1.0f) axpy(y, w.scale, y, n * w.n_out, false, st_);
+}
+
+void Engine::lin_i8(const Dev& w, const float* x, float* y, int n, const void* xq_i8) {
+    if (xq_i8 && mmq_ && n >= kStageRows && !(half_sum_guard_ && Mmq::half_sums((int) w.type)) &&
+        Mmq::int8((int) w.type, w.n_in) && Mmq::fits((int) w.type, w.n_out, w.n_in)) {
+        if (prompt_lent_ || work_lent_)
+            throw std::logic_error("a prompt's product with its buffers lent to the expert cache");
+        mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, xq_i8, nullptr, nullptr, n, n, y, w.n_out, st_);
+        if (w.scale != 1.0f) axpy(y, w.scale, y, n * w.n_out, false, st_);
+        return;
+    }
+    lin(w, x, y, n, nullptr);
 }
 
 void Engine::lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x) {
@@ -9220,11 +9233,19 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // the call's n rows are quantized once and each expert's rows read by token, where they were quantized once an
     // expert (rg rows), 8 times the work for Qwen3.6.
     const bool by_token = Mmq::reads_by_index(gt, n_embd_) && (!L.mixed() || Mmq::reads_by_index(ut, n_embd_));
+    const void* const pre_xn = (by_token && xn_i8_ && xn_i8_n_ == n && Mmq::int8(gt, n_embd_) &&
+                                (!L.mixed() || Mmq::int8(ut, n_embd_)))
+                                   ? xn_i8_
+                                   : nullptr;
+    xn_i8_ = nullptr;
+    xn_i8_n_ = 0;
+    const void* const mq_use = pre_xn ? pre_xn : mq_;
+    const void* const mqu_use = pre_xn ? pre_xn : mqu_;
     const int32_t* tok_of = by_token ? d_tok : nullptr;
     const int64_t q_rows = by_token ? n : rg;
     const auto up_mul = [&](const uint8_t* w, size_t stride, int m, const int32_t* bounds, int64_t most) {
         if (L.mixed())
-            mmq_->mul(w + L.gu_bytes, ut, ff, n_embd_, stride, m, mqu_, bounds, iota_, q_rows, most, gu_ + ff, ff2, st_,
+            mmq_->mul(w + L.gu_bytes, ut, ff, n_embd_, stride, m, mqu_use, bounds, iota_, q_rows, most, gu_ + ff, ff2, st_,
                       tok_of);
     };
     // expert_tiles_: the cached experts' slots as offsets from the lowest one, for a launch a class (Mmq::mul_at())
@@ -9268,8 +9289,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // The card's part.  With the CPU's beside it, the rows of its experts' places are left at nothing.
     const auto card = [&] {
         if (n_cpu > 0) ck(cudaMemsetAsync(dx_, 0, (size_t) rr * n_embd_ * sizeof(float), cs(st_)), "expert rows");
-        if (rg > 0) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mq_, gt, n_embd_, n_embd_, q_rows, st_);
-        if (rg > 0 && L.mixed()) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mqu_, ut, n_embd_, n_embd_, q_rows, st_);
+        if (rg > 0 && !pre_xn) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mq_, gt, n_embd_, n_embd_, q_rows, st_);
+        if (rg > 0 && L.mixed() && !pre_xn)
+            Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mqu_, ut, n_embd_, n_embd_, q_rows, st_);
 
         // The cached experts whose slots lie one behind the other are the matrices of one launch, as the experts of
         // a staging round are; a launch for each class that has rows among them.  The cache is filled a layer's
@@ -9304,11 +9326,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         }
         if (by_at) {
             each_class_at([&](int g0, int m, int most) {
-                mul_at(slot0, g0, gt, gu_rows, n_embd_, m, mq_, iota_, q_rows, most, gu_, ff2, tok_of);
+                mul_at(slot0, g0, gt, gu_rows, n_embd_, m, mq_use, iota_, q_rows, most, gu_, ff2, tok_of);
             });
         } else {
             for (const Run& r : runs_) {
-                mmq_->mul(slot_of(r.j), gt, gu_rows, n_embd_, L.slot_bytes, r.m, mq_, d_cb + (size_t) r.c * cb_row + r.j,
+                mmq_->mul(slot_of(r.j), gt, gu_rows, n_embd_, L.slot_bytes, r.m, mq_use, d_cb + (size_t) r.c * cb_row + r.j,
                           iota_, q_rows, r.most, gu_, ff2, st_, tok_of);
                 up_mul(slot_of(r.j), L.slot_bytes, r.m, d_cb + (size_t) r.c * cb_row + r.j, r.most);
             }
@@ -9446,7 +9468,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             };
             each_class([&](int k, int top) {
                 const int32_t* b = n_tile == 1 ? d_bounds + g0 : d_tb + (size_t) k * tile_row + (size_t) (g0 - n_cached + r);
-                mmq_->mul(sb, gt, gu_rows, n_embd_, step, m, mq_, b, iota_, q_rows, top, gu_, ff2, st_, tok_of);
+                mmq_->mul(sb, gt, gu_rows, n_embd_, step, m, mq_use, b, iota_, q_rows, top, gu_, ff2, st_, tok_of);
                 up_mul(sb, step, m, b, top);
             });
             ExpertScales er = es;
@@ -11120,6 +11142,10 @@ void Engine::layer_pack(int il, const Pack& p, float* rows) {
         shift_rows(-by);
     }
     const Call& last = calls_[(size_t) (p.first + p.n - 1)];
+    if (p.n > 1) {
+        xn_i8_ = nullptr;
+        xn_i8_n_ = 0;
+    }
     r_ = rows;
     pos_ = last.pos;
     if (L.moe) {

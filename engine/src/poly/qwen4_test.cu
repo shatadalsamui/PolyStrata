@@ -3,6 +3,7 @@
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "qwen4_loop.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 
@@ -781,6 +782,83 @@ void test_gdn_prefill_fused(std::mt19937& rng, cudaStream_t st) {
     cudaFree(dp_fus); cudaFree(ds_fus); cudaFree(dqkv_fus); cudaFree(da_fus); cudaFree(db_fus); cudaFree(do_fus);
     std::printf("PASS gdn_prefill_fused (qkv/beta/past bitwise exact, alpha/out verified, rows=%d)\n", rows);
 }
+
+#if !defined(STRATA_GPU_METAL)
+void test_gr_i8_bits(std::mt19937& rng, cudaStream_t st) {
+    const int rows = 33, n_embd = 2048, hc = 4, d = hc * n_embd;
+    const size_t xq_gr_bytes = (size_t) rows * d * 5 / 4;
+    const size_t xq_out_bytes = (size_t) rows * n_embd * 5 / 4;
+    auto hr_in = rand_vec((size_t) rows * d, rng, 1.5f);
+    auto hres = rand_vec((size_t) rows * n_embd, rng, 1.5f);
+    auto hw = rand_vec(n_embd, rng, 1.2f);
+    auto hg = rand_vec((size_t) rows * d, rng, 1.5f);
+
+    float *dr_in = nullptr, *dres = nullptr, *dw = nullptr, *dg = nullptr;
+    float *dr_ref = nullptr, *dr_fus = nullptr, *dxn_ref = nullptr, *dxn_fus = nullptr;
+    float *dout_ref = nullptr, *dout_fus = nullptr;
+    void *dxq_ref = nullptr, *dxq_fus = nullptr, *dxqo_ref = nullptr, *dxqo_fus = nullptr;
+    ck(cudaMalloc(&dr_in, hr_in.size() * 4), "i8 r_in");
+    ck(cudaMalloc(&dres, hres.size() * 4), "i8 res");
+    ck(cudaMalloc(&dw, hw.size() * 4), "i8 w");
+    ck(cudaMalloc(&dg, hg.size() * 4), "i8 g");
+    ck(cudaMalloc(&dr_ref, hr_in.size() * 4), "i8 r_ref");
+    ck(cudaMalloc(&dr_fus, hr_in.size() * 4), "i8 r_fus");
+    ck(cudaMalloc(&dxn_ref, hr_in.size() * 4), "i8 xn_ref");
+    ck(cudaMalloc(&dxn_fus, hr_in.size() * 4), "i8 xn_fus");
+    ck(cudaMalloc(&dout_ref, hres.size() * 4), "i8 out_ref");
+    ck(cudaMalloc(&dout_fus, hres.size() * 4), "i8 out_fus");
+    ck(cudaMalloc(&dxq_ref, xq_gr_bytes), "i8 xq_ref");
+    ck(cudaMalloc(&dxq_fus, xq_gr_bytes), "i8 xq_fus");
+    ck(cudaMalloc(&dxqo_ref, xq_out_bytes), "i8 xqo_ref");
+    ck(cudaMalloc(&dxqo_fus, xq_out_bytes), "i8 xqo_fus");
+
+    ck(cudaMemcpy(dr_in, hr_in.data(), hr_in.size() * 4, cudaMemcpyHostToDevice), "i8 h2d r");
+    ck(cudaMemcpy(dres, hres.data(), hres.size() * 4, cudaMemcpyHostToDevice), "i8 h2d res");
+    ck(cudaMemcpy(dw, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice), "i8 h2d w");
+    ck(cudaMemcpy(dg, hg.data(), hg.size() * 4, cudaMemcpyHostToDevice), "i8 h2d g");
+
+    auto check_eq = [&](const char* tag, const void* a, const void* b, size_t bytes) {
+        std::vector<uint8_t> ha(bytes), hb(bytes);
+        ck(cudaMemcpy(ha.data(), a, bytes, cudaMemcpyDeviceToHost), "i8 d2h a");
+        ck(cudaMemcpy(hb.data(), b, bytes, cudaMemcpyDeviceToHost), "i8 d2h b");
+        if (std::memcmp(ha.data(), hb.data(), bytes) != 0) {
+            std::fprintf(stderr, "FAIL gr_i8_bits: %s byte mismatch\n", tag);
+            std::exit(1);
+        }
+    };
+
+    // 1. q4_gr_norm_quant (xq_is_i8=true vs separate gemm_iq_i8_quantize)
+    q4_gr_norm_quant(dr_in, dw, dxn_ref, nullptr, n_embd, hc, 1e-6f, rows, st, false);
+    strata::kernels::gemm_iq_i8_quantize(dxn_ref, nullptr, d, rows, d, dxq_ref, st);
+    q4_gr_norm_quant(dr_in, dw, dxn_fus, dxq_fus, n_embd, hc, 1e-6f, rows, st, true);
+    ck(cudaStreamSynchronize(st), "i8 sync 1");
+    check_eq("gr_norm_quant f32", dxn_ref, dxn_fus, hr_in.size() * 4);
+    check_eq("gr_norm_quant i8m", dxq_ref, dxq_fus, xq_gr_bytes);
+
+    // 2. q4_gr_write_norm_quant (xq_is_i8=true)
+    q4_gr_write_norm_quant(dres, dr_in, dw, dr_ref, dxn_ref, nullptr, n_embd, hc, 1e-6f, rows, st, false);
+    strata::kernels::gemm_iq_i8_quantize(dxn_ref, nullptr, d, rows, d, dxq_ref, st);
+    q4_gr_write_norm_quant(dres, dr_in, dw, dr_fus, dxn_fus, dxq_fus, n_embd, hc, 1e-6f, rows, st, true);
+    ck(cudaStreamSynchronize(st), "i8 sync 2");
+    check_eq("gr_write_norm_quant res", dr_ref, dr_fus, hr_in.size() * 4);
+    check_eq("gr_write_norm_quant xn", dxn_ref, dxn_fus, hr_in.size() * 4);
+    check_eq("gr_write_norm_quant i8m", dxq_ref, dxq_fus, xq_gr_bytes);
+
+    // 3. q4_gr_gate_mean_quant (xq_is_i8=true)
+    q4_gr_gate_mean_quant(dxn_ref, dg, dout_ref, nullptr, n_embd, hc, rows, st, false);
+    strata::kernels::gemm_iq_i8_quantize(dout_ref, nullptr, n_embd, rows, n_embd, dxqo_ref, st);
+    q4_gr_gate_mean_quant(dxn_fus, dg, dout_fus, dxqo_fus, n_embd, hc, rows, st, true);
+    ck(cudaStreamSynchronize(st), "i8 sync 3");
+    check_eq("gr_gate_mean_quant out", dout_ref, dout_fus, hres.size() * 4);
+    check_eq("gr_gate_mean_quant i8m", dxqo_ref, dxqo_fus, xq_out_bytes);
+
+    cudaFree(dr_in); cudaFree(dres); cudaFree(dw); cudaFree(dg);
+    cudaFree(dr_ref); cudaFree(dr_fus); cudaFree(dxn_ref); cudaFree(dxn_fus);
+    cudaFree(dout_ref); cudaFree(dout_fus); cudaFree(dxq_ref); cudaFree(dxq_fus);
+    cudaFree(dxqo_ref); cudaFree(dxqo_fus);
+    std::printf("PASS gr_i8_bits (norm / write_norm / gate_mean i8m bitwise exact, rows=%d, d=%d)\n", rows, d);
+}
+#endif
 
 #if !defined(STRATA_GPU_METAL)
 void test_gr_fused_gemv_and_swiglu(std::mt19937& rng, cudaStream_t st) {
@@ -2931,6 +3009,7 @@ int main() {
     test_gdn_decode_fused(rng, st);
     test_gdn_prefill_fused(rng, st);
 #if !defined(STRATA_GPU_METAL)
+    test_gr_i8_bits(rng, st);
     test_gr_fused_gemv_and_swiglu(rng, st);
     test_moe_combine_gr_write(rng, st);
     test_mul_sigmoid_q8_1(rng, st);

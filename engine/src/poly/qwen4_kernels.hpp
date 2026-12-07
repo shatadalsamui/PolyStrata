@@ -16,7 +16,7 @@ namespace strata::poly {
 /// Per-stream RMSNorm over [rows, hc, n_embd] with weights w_norm [hc * n_embd].
 /// When xq != nullptr (requires n_embd % 32 == 0), also quantizes xn to Q8_1 blocks in the same launch.
 void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
-                      int n_embd, int hc, int rows, float eps, void* stream);
+                      int n_embd, int hc, int rows, float eps, void* stream, bool xq_is_i8 = false);
 
 /// Residual scatter write in place on r [rows, hc * n_embd]:
 ///   r[t, c, d] += block_out[t, d] * (2.0f * sigmoid(inject[t, c] / hc)).
@@ -27,7 +27,7 @@ void q4_gr_write(float* r, const float* block_out, const float* inject,
 /// Updates r in place, writes xn [rows, hc * n_embd], and (when xq != nullptr) Q8_1 blocks of xn into xq.
 void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_inject,
                             const float* w_norm, float* xn, void* xq,
-                            int n_embd, int hc, int rows, float eps, void* stream);
+                            int n_embd, int hc, int rows, float eps, void* stream, bool xq_is_i8 = false);
 
 /// Splits merged down+inject projection output [rows, hc_lr + hc] into:
 ///   lo[t, k]     = silu(in[t, k] / hc),   k in [0, hc_lr)
@@ -43,7 +43,7 @@ void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void*
 ///   mixed[t, d] = (1 / hc) * sum_c xn[t, c, d] * sigmoid(gate[t, c, d]).
 /// When mixed_xq != nullptr (requires n_embd % 32 == 0), also quantizes mixed to Q8_1 blocks in the same launch.
 void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, void* mixed_xq,
-                           int n_embd, int hc, int rows, void* stream);
+                           int n_embd, int hc, int rows, void* stream, bool xq_is_i8 = false);
 
 // ---- 2. PLE N-gram Engram (blk.1) ----
 

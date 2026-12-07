@@ -323,6 +323,8 @@ size_t halves_bytes(int64_t rows, int64_t cols) { return ((size_t) rows * (size_
 struct Ctx {
     int32_t* bounds = nullptr;
     int32_t bounds_host[2] = {0, 0};
+    int32_t last_bounds_rows = -1;
+    void* last_bounds_stream = nullptr;
     float* y = nullptr;
     size_t y_floats = 0;
     cublasHandle_t blas = nullptr;
@@ -447,9 +449,14 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
     const int32_t* host_bounds = c.bounds_host;   // the BLAS path's, on the host
     if (!bounds) {   // one matrix takes every row
         if (n != 1) throw std::runtime_error("strata-poly prompt product: several matrices need their bounds");
-        c.bounds_host[0] = 0;
-        c.bounds_host[1] = (int32_t) total_rows;
-        ck(cudaMemcpyAsync(c.bounds, c.bounds_host, sizeof c.bounds_host, cudaMemcpyHostToDevice, s), "a matrix's bounds");
+        if (c.last_bounds_rows != (int32_t) total_rows || c.last_bounds_stream != stream) {
+            c.bounds_host[0] = 0;
+            c.bounds_host[1] = (int32_t) total_rows;
+            ck(cudaMemcpyAsync(c.bounds, c.bounds_host, sizeof c.bounds_host, cudaMemcpyHostToDevice, s),
+               "a matrix's bounds");
+            c.last_bounds_rows = (int32_t) total_rows;
+            c.last_bounds_stream = stream;
+        }
         bounds = c.bounds;
     } else {
         const char* d = (const char*) bounds;
