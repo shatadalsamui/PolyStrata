@@ -889,9 +889,14 @@ __device__ __forceinline__ uint32_t order_key(float s) {
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
 
+constexpr int kTopkSmemBlocks = 4096;
+
 // 4-pass 8-bit radix top-k over complete blocks [0, nv), emitting selected cells in ascending order + tail cells.
 // Uses coalesced strided reads for the 4 radix passes, parallel warp scans for digit/offset prefix sums,
 // and warp-coalesced ballot compaction for ascending emit (exact tie-breaking by lowest block index).
+// When SMEM_CACHE is true (nv <= 4096), caches order_key(score[b]) once in 16 KB SMEM during the first pass,
+// eliminating 5 of 6 global score reads and 5 of 6 order_key conversions.
+template <bool SMEM_CACHE>
 __global__ void __launch_bounds__(256)
 q4_qsa_topk_kernel(const float* __restrict__ score, int score_stride,
                    int32_t* __restrict__ sel_ids, int sel_cap, int32_t* __restrict__ sel_count,
@@ -899,6 +904,7 @@ q4_qsa_topk_kernel(const float* __restrict__ score, int score_stride,
     __shared__ int hist[256];
     __shared__ int s_a[8], s_b[8], s_warp[8];
     __shared__ int s_digit, s_above;
+    __shared__ uint32_t s_keys[SMEM_CACHE ? kTopkSmemBlocks : 1];
 
     const int qi = blockIdx.x;
     const int tid = threadIdx.x;
@@ -926,7 +932,17 @@ q4_qsa_topk_kernel(const float* __restrict__ score, int score_stride,
         const uint32_t hi_mask = (shift == 24) ? 0u : (0xffffffffu << (shift + 8));
         const uint32_t pfx_m = prefix & hi_mask;
         for (int b = tid; b < nv; b += 256) {
-            const uint32_t k = order_key(__ldg(sc + b));
+            uint32_t k;
+            if constexpr (SMEM_CACHE) {
+                if (shift == 24) {
+                    k = order_key(__ldg(sc + b));
+                    s_keys[b] = k;
+                } else {
+                    k = s_keys[b];
+                }
+            } else {
+                k = order_key(__ldg(sc + b));
+            }
             if (shift == 24 || (k & hi_mask) == pfx_m) atomicAdd(&hist[(k >> shift) & 255u], 1);
         }
         __syncthreads();
@@ -972,7 +988,7 @@ q4_qsa_topk_kernel(const float* __restrict__ score, int score_stride,
     const int w1 = min(w0 + w_per, nv);
     int w_gt = 0, w_eq = 0;
     for (int b = w0 + lane; b < w1; b += 32) {
-        const uint32_t k = order_key(__ldg(sc + b));
+        const uint32_t k = SMEM_CACHE ? s_keys[b] : order_key(__ldg(sc + b));
         if (k > thr) ++w_gt;
         else if (k == thr) ++w_eq;
     }
@@ -1018,7 +1034,7 @@ q4_qsa_topk_kernel(const float* __restrict__ score, int score_stride,
     for (int b_chunk = w0; b_chunk < w1; b_chunk += 32) {
         const int b = b_chunk + lane;
         const bool in_r = (b < w1);
-        const uint32_t k = in_r ? order_key(__ldg(sc + b)) : 0u;
+        const uint32_t k = in_r ? (SMEM_CACHE ? s_keys[b] : order_key(__ldg(sc + b))) : 0u;
         const bool is_gt = in_r && (k > thr);
         const bool is_eq = in_r && (k == thr);
         const unsigned eq_mask = __ballot_sync(0xffffffffu, is_eq);
@@ -2690,8 +2706,15 @@ void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int s
 void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
                  int top_blocks, int idx_block, int64_t pos, int rows, void* stream, const long long* at) {
     if (rows <= 0) return;
-    q4_qsa_topk_kernel<<<rows, 256, 0, cs(stream)>>>(
-        score, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block, (long long) pos, at);
+    const bool use_smem =
+        (score_stride <= kTopkSmemBlocks) || (!at && idx_block > 0 && (pos + rows) / idx_block <= kTopkSmemBlocks);
+    if (use_smem) {
+        q4_qsa_topk_kernel<true><<<rows, 256, 0, cs(stream)>>>(
+            score, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block, (long long) pos, at);
+    } else {
+        q4_qsa_topk_kernel<false><<<rows, 256, 0, cs(stream)>>>(
+            score, score_stride, sel_ids, sel_cap, sel_count, top_blocks, idx_block, (long long) pos, at);
+    }
     launched("q4_qsa_topk");
 }
 

@@ -2132,63 +2132,66 @@ void test_qsa_score_tiled_bits(std::mt19937& rng, cudaStream_t st) {
 
 void test_qsa_topk_exact(std::mt19937& rng, cudaStream_t st) {
     const int idx_block = 4, top_blocks = 512, sel_cap = top_blocks * idx_block + idx_block - 1;
-    const int max_blocks = 5003;
     const int rows = 4;
-    const int64_t pos = (int64_t) (max_blocks - 1) * idx_block; // tests tail = 1, 2, 3, 0 across 4 rows
-    auto sc = rand_vec((size_t) rows * max_blocks, rng, 3.0f);
-    // Plant heavy ties right across the threshold + negative/zero/NaN values
-    for (int r = 0; r < rows; ++r) {
-        for (int b = 100; b < 700; b += 3) sc[(size_t) r * max_blocks + b] = 2.5f;
-        sc[(size_t) r * max_blocks + 0] = -0.0f;
-        sc[(size_t) r * max_blocks + 1] = std::numeric_limits<float>::quiet_NaN();
-    }
-    float* d_sc = nullptr;
-    int32_t *d_sel = nullptr, *d_cnt = nullptr;
-    ck(cudaMalloc(&d_sc, sc.size() * 4), "m");
-    ck(cudaMalloc(&d_sel, (size_t) rows * sel_cap * 4), "m");
-    ck(cudaMalloc(&d_cnt, (size_t) rows * 4), "m");
-    ck(cudaMemcpy(d_sc, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice), "c");
-    q4_qsa_topk(d_sc, max_blocks, d_sel, sel_cap, d_cnt, top_blocks, idx_block, pos, rows, st);
-    ck(cudaStreamSynchronize(st), "topk sync");
-    std::vector<int32_t> sel((size_t) rows * sel_cap), cnt(rows);
-    ck(cudaMemcpy(sel.data(), d_sel, sel.size() * 4, cudaMemcpyDeviceToHost), "c");
-    ck(cudaMemcpy(cnt.data(), d_cnt, cnt.size() * 4, cudaMemcpyDeviceToHost), "c");
-    auto okey = [](float s) -> uint32_t {
-        const float v = s + 0.0f;
-        if (!(v == v)) return 0u;
-        uint32_t b = 0;
-        std::memcpy(&b, &v, 4);
-        return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
-    };
-    for (int r = 0; r < rows; ++r) {
-        const int n_kv = (int) (pos + r + 1);
-        const int nv = n_kv / idx_block;
-        const int n_tail = n_kv - nv * idx_block;
-        std::vector<std::pair<uint32_t, int>> v(nv);
-        for (int b = 0; b < nv; ++b) v[b] = {okey(sc[(size_t) r * max_blocks + b]), b};
-        std::stable_sort(v.begin(), v.end(), [](auto& a, auto& b) {
-            return a.first != b.first ? a.first > b.first : a.second < b.second;
-        });
-        std::vector<int> picked;
-        picked.reserve(top_blocks);
-        for (int i = 0; i < top_blocks; ++i) picked.push_back(v[i].second);
-        std::sort(picked.begin(), picked.end());
-        std::vector<int32_t> want;
-        for (int b : picked) for (int c = 0; c < idx_block; ++c) want.push_back(b * idx_block + c);
-        for (int t = 0; t < n_tail; ++t) want.push_back(nv * idx_block + t);
-        if (cnt[r] != (int32_t) want.size()) {
-            std::fprintf(stderr, "FAIL qsa_topk_exact row %d count: got %d want %zu\n", r, cnt[r], want.size());
-            std::exit(1);
+    for (int max_blocks : {3200, 4096, 5003}) {
+        const int64_t pos = (int64_t) (max_blocks - 1) * idx_block; // tests tail = 1, 2, 3, 0 across 4 rows
+        auto sc = rand_vec((size_t) rows * max_blocks, rng, 3.0f);
+        // Plant heavy ties right across the threshold + negative/zero/NaN values
+        for (int r = 0; r < rows; ++r) {
+            for (int b = 100; b < 700; b += 3) sc[(size_t) r * max_blocks + b] = 2.5f;
+            sc[(size_t) r * max_blocks + 0] = -0.0f;
+            sc[(size_t) r * max_blocks + 1] = std::numeric_limits<float>::quiet_NaN();
         }
-        for (size_t j = 0; j < want.size(); ++j) {
-            if (sel[(size_t) r * sel_cap + j] != want[j]) {
-                std::fprintf(stderr, "FAIL qsa_topk_exact row %d cell %zu: got %d want %d\n", r, j, sel[(size_t) r * sel_cap + j], want[j]);
+        float* d_sc = nullptr;
+        int32_t *d_sel = nullptr, *d_cnt = nullptr;
+        ck(cudaMalloc(&d_sc, sc.size() * 4), "m");
+        ck(cudaMalloc(&d_sel, (size_t) rows * sel_cap * 4), "m");
+        ck(cudaMalloc(&d_cnt, (size_t) rows * 4), "m");
+        ck(cudaMemcpy(d_sc, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice), "c");
+        q4_qsa_topk(d_sc, max_blocks, d_sel, sel_cap, d_cnt, top_blocks, idx_block, pos, rows, st);
+        ck(cudaStreamSynchronize(st), "topk sync");
+        std::vector<int32_t> sel((size_t) rows * sel_cap), cnt(rows);
+        ck(cudaMemcpy(sel.data(), d_sel, sel.size() * 4, cudaMemcpyDeviceToHost), "c");
+        ck(cudaMemcpy(cnt.data(), d_cnt, cnt.size() * 4, cudaMemcpyDeviceToHost), "c");
+        auto okey = [](float s) -> uint32_t {
+            const float v = s + 0.0f;
+            if (!(v == v)) return 0u;
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+        };
+        for (int r = 0; r < rows; ++r) {
+            const int n_kv = (int) (pos + r + 1);
+            const int nv = n_kv / idx_block;
+            const int n_tail = n_kv - nv * idx_block;
+            std::vector<std::pair<uint32_t, int>> v(nv);
+            for (int b = 0; b < nv; ++b) v[b] = {okey(sc[(size_t) r * max_blocks + b]), b};
+            std::stable_sort(v.begin(), v.end(), [](auto& a, auto& b) {
+                return a.first != b.first ? a.first > b.first : a.second < b.second;
+            });
+            std::vector<int> picked;
+            picked.reserve(top_blocks);
+            for (int i = 0; i < top_blocks; ++i) picked.push_back(v[i].second);
+            std::sort(picked.begin(), picked.end());
+            std::vector<int32_t> want;
+            for (int b : picked) for (int c = 0; c < idx_block; ++c) want.push_back(b * idx_block + c);
+            for (int t = 0; t < n_tail; ++t) want.push_back(nv * idx_block + t);
+            if (cnt[r] != (int32_t) want.size()) {
+                std::fprintf(stderr, "FAIL qsa_topk_exact (max_blocks=%d) row %d count: got %d want %zu\n",
+                             max_blocks, r, cnt[r], want.size());
                 std::exit(1);
             }
+            for (size_t j = 0; j < want.size(); ++j) {
+                if (sel[(size_t) r * sel_cap + j] != want[j]) {
+                    std::fprintf(stderr, "FAIL qsa_topk_exact (max_blocks=%d) row %d cell %zu: got %d want %d\n",
+                                 max_blocks, r, j, sel[(size_t) r * sel_cap + j], want[j]);
+                    std::exit(1);
+                }
+            }
         }
+        cudaFree(d_sc); cudaFree(d_sel); cudaFree(d_cnt);
     }
-    cudaFree(d_sc); cudaFree(d_sel); cudaFree(d_cnt);
-    std::printf("PASS qsa_topk_exact (5003 blocks, heavy cross-warp ties + NaN + tails)\n");
+    std::printf("PASS qsa_topk_exact (3200/4096/5003 blocks, SMEM+global, heavy cross-warp ties + NaN + tails)\n");
 }
 
 #if !defined(STRATA_GPU_METAL)
