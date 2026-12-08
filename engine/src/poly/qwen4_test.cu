@@ -657,14 +657,42 @@ void test_qsa_q8_tc(std::mt19937& rng, cudaStream_t st) {
     ck(cudaStreamSynchronize(st), "simt");
     ck(cudaMemcpy(out_simt.data(), d_out, out_simt.size() * 4, cudaMemcpyDeviceToHost), "c");
     q4_qsa_attend_q8_tc(true);
+
+    // Also verify FP16 TC QSA attention parity against SIMT.
+    auto kf_f32 = rand_vec((size_t) n_cells * n_kv * dim, rng, 0.5f);
+    auto vf_f32 = rand_vec((size_t) n_cells * n_kv * dim, rng, 0.5f);
+    std::vector<uint16_t> kf16(kf_f32.size()), vf16(vf_f32.size());
+    for (size_t i = 0; i < kf16.size(); ++i) {
+        const __half kh = __float2half(kf_f32[i]), vh = __float2half(vf_f32[i]);
+        std::memcpy(&kf16[i], &kh, 2);
+        std::memcpy(&vf16[i], &vh, 2);
+    }
+    uint16_t *d_kf16 = nullptr, *d_vf16 = nullptr;
+    ck(cudaMalloc(&d_kf16, kf16.size() * 2), "m");
+    ck(cudaMalloc(&d_vf16, vf16.size() * 2), "m");
+    ck(cudaMemcpy(d_kf16, kf16.data(), kf16.size() * 2, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(d_vf16, vf16.data(), vf16.size() * 2, cudaMemcpyHostToDevice), "c");
+    std::vector<float> out_f16_tc(q.size()), out_f16_simt(q.size());
+    q4_qsa_attend(d_q, d_kf16, d_vf16, Kvq8{}, Kvq8{}, d_sel, sel_cap, d_cnt, d_out, nullptr, 0,
+                  dim, n_head, n_kv, rows, scale, n_cells, st);
+    ck(cudaStreamSynchronize(st), "f16 tc");
+    ck(cudaMemcpy(out_f16_tc.data(), d_out, out_f16_tc.size() * 4, cudaMemcpyDeviceToHost), "c");
+    q4_qsa_attend_q8_tc(false);
+    q4_qsa_attend(d_q, d_kf16, d_vf16, Kvq8{}, Kvq8{}, d_sel, sel_cap, d_cnt, d_out, nullptr, 0,
+                  dim, n_head, n_kv, rows, scale, n_cells, st);
+    ck(cudaStreamSynchronize(st), "f16 simt");
+    ck(cudaMemcpy(out_f16_simt.data(), d_out, out_f16_simt.size() * 4, cudaMemcpyDeviceToHost), "c");
+    q4_qsa_attend_q8_tc(true);
+    cudaFree(d_kf16); cudaFree(d_vf16);
     cudaFree(d_q); cudaFree(d_out); cudaFree(d_kc); cudaFree(d_vc);
     cudaFree(d_ks); cudaFree(d_vs); cudaFree(d_sel); cudaFree(d_cnt);
     const float md = max_diff(out_tc, out_simt);
-    if (md > 2e-3f || !std::isfinite(md)) {
-        std::fprintf(stderr, "FAIL qsa_q8_tc: max_diff=%.3e (> 2e-3)\n", md);
+    const float md_f16 = max_diff(out_f16_tc, out_f16_simt);
+    if (md > 2e-3f || !std::isfinite(md) || md_f16 > 5e-4f || !std::isfinite(md_f16)) {
+        std::fprintf(stderr, "FAIL qsa_q8_tc: q8_diff=%.3e f16_diff=%.3e\n", md, md_f16);
         std::exit(1);
     }
-    std::printf("PASS qsa_q8_tc (max_diff=%.3e vs exact SIMT)\n", md);
+    std::printf("PASS qsa_q8_tc (q8_diff=%.3e, f16_diff=%.3e)\n", md, md_f16);
 }
 
 void test_gdn_sigmoid(std::mt19937& rng) {
@@ -3258,6 +3286,71 @@ int main() {
     test_qsa_kernels(rng);
     test_qsa_g8_bits(rng);
     test_qsa_q8_tc(rng, st);
+
+    // Verify attn_flash256_kernel whole + ml_out + merge_attn_piece parity against FP64 reference.
+    {
+        const int dim = 256, n_head = 16, n_kv = 2, n_tok = 37, total_kv = 175, split = 113;
+        const int64_t pos0 = total_kv - n_tok;
+        const float scale = 1.0f / std::sqrt((float) dim);
+        auto h_q = rand_vec((size_t) n_tok * n_head * dim, rng, 0.5f);
+        auto h_k32 = rand_vec((size_t) total_kv * n_kv * dim, rng, 0.5f);
+        auto h_v32 = rand_vec((size_t) total_kv * n_kv * dim, rng, 0.5f);
+        std::vector<uint16_t> h_k16(h_k32.size()), h_v16(h_v32.size());
+        for (size_t i = 0; i < h_k16.size(); ++i) {
+            const __half kh = __float2half(h_k32[i]), vh = __float2half(h_v32[i]);
+            std::memcpy(&h_k16[i], &kh, 2); std::memcpy(&h_v16[i], &vh, 2);
+            h_k32[i] = __half2float(kh); h_v32[i] = __half2float(vh);
+        }
+        std::vector<float> ref((size_t) n_tok * n_head * dim, 0.0f);
+        const int G = n_head / n_kv;
+        for (int t = 0; t < n_tok; ++t) {
+            for (int h = 0; h < n_head; ++h) {
+                const int kvh = h / G;
+                const int kv_len = (int) (pos0 + t + 1);
+                std::vector<double> sc((size_t) kv_len);
+                double mx = -1e30;
+                for (int k = 0; k < kv_len; ++k) {
+                    double dot = 0.0;
+                    for (int d = 0; d < dim; ++d)
+                        dot += (double) h_q[((size_t) t * n_head + h) * dim + d] * h_k32[((size_t) k * n_kv + kvh) * dim + d];
+                    sc[(size_t) k] = dot * scale;
+                    mx = std::max(mx, sc[(size_t) k]);
+                }
+                double sum = 0.0;
+                for (int k = 0; k < kv_len; ++k) { sc[(size_t) k] = std::exp(sc[(size_t) k] - mx); sum += sc[(size_t) k]; }
+                for (int d = 0; d < dim; ++d) {
+                    double acc = 0.0;
+                    for (int k = 0; k < kv_len; ++k) acc += sc[(size_t) k] * h_v32[((size_t) k * n_kv + kvh) * dim + d];
+                    ref[((size_t) t * n_head + h) * dim + d] = (float) (acc / sum);
+                }
+            }
+        }
+        float *dq = nullptr, *dout = nullptr, *dpart = nullptr, *dml0 = nullptr, *dml1 = nullptr, *dscore = nullptr, *dawork = nullptr;
+        uint16_t *dk = nullptr, *dv = nullptr;
+        const size_t qf = h_q.size(), mlf = 2ull * n_tok * n_head, sf = 1ull << 20;
+        ck(cudaMalloc(&dq, qf * 4), "m"); ck(cudaMalloc(&dout, qf * 4), "m"); ck(cudaMalloc(&dpart, qf * 4), "m");
+        ck(cudaMalloc(&dml0, mlf * 4), "m"); ck(cudaMalloc(&dml1, mlf * 4), "m");
+        ck(cudaMalloc(&dscore, sf * 4), "m"); ck(cudaMalloc(&dawork, 4 * qf * 4), "m");
+        ck(cudaMalloc(&dk, h_k16.size() * 2), "m"); ck(cudaMalloc(&dv, h_v16.size() * 2), "m");
+        ck(cudaMemcpy(dq, h_q.data(), qf * 4, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(dk, h_k16.data(), h_k16.size() * 2, cudaMemcpyHostToDevice), "c");
+        ck(cudaMemcpy(dv, h_v16.data(), h_v16.size() * 2, cudaMemcpyHostToDevice), "c");
+        // Piece 0: keys [0, split), all n_tok >= split-pos0? Split at 113 (< pos0 = 138): whole=true; Piece 1: [split, total_kv), causal from pos0 - split
+        const size_t stride_kv = (size_t) n_kv * dim;
+        attend_batch(nullptr, dq, dk, dv, split - n_tok, n_tok, dscore, sf, dawork, dout, dim, n_head, n_kv, scale, st, 0, 0, true, {}, {}, nullptr, nullptr, 0, nullptr, dml0);
+        attend_batch(nullptr, dq, dk + (size_t) split * stride_kv, dv + (size_t) split * stride_kv, pos0 - split, n_tok, dscore, sf, dawork, dpart, dim, n_head, n_kv, scale, st, 0, 0, false, {}, {}, nullptr, nullptr, 0, nullptr, dml1);
+        merge_attn_piece(dout, dml0, dpart, dml1, n_tok, n_head, dim, st);
+        ck(cudaStreamSynchronize(st), "flash256 piece");
+        std::vector<float> got(qf);
+        ck(cudaMemcpy(got.data(), dout, qf * 4, cudaMemcpyDeviceToHost), "c");
+        cudaFree(dq); cudaFree(dout); cudaFree(dpart); cudaFree(dml0); cudaFree(dml1); cudaFree(dscore); cudaFree(dawork); cudaFree(dk); cudaFree(dv);
+        const float md = max_diff(got, ref);
+        if (md > 3e-3f || !std::isfinite(md)) {
+            std::fprintf(stderr, "FAIL flash256_piece_parity: max_diff=%.3e (> 3e-3)\n", md);
+            std::exit(1);
+        }
+        std::printf("PASS flash256_piece_parity (whole+causal merge via attn_flash256_kernel: max_diff=%.3e)\n", md);
+    }
     test_qsa_score_tiled_bits(rng, st);
     test_qsa_topk_exact(rng, st);
     test_qsa_score_bits(rng);

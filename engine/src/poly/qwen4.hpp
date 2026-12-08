@@ -476,8 +476,8 @@ private:
 
     // Opt-in BasinKV sparse KV-cache offload & lookahead prefetch (--basinkv)
     std::unique_ptr<BasinKvPool> basinkv_;
-    uint16_t* basin_stage_k_ = nullptr;
-    uint16_t* basin_stage_v_ = nullptr;
+    uint16_t* basin_stage_k_[2] = {nullptr, nullptr};
+    uint16_t* basin_stage_v_[2] = {nullptr, nullptr};
     int basin_stage_rows_ = 0;
     bool in_keep_replay_ = false;
     // --basinkv-qsa: block selection from the model's own QSA indexer (trunk layers only; per-layer reduced score

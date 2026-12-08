@@ -386,12 +386,74 @@ int main(int argc, char** argv) {
                           {30001, 100, few(100, 160)}, {120000, kBatch, kScore}};
     for (const Case& c : cases)
         bad += check(blas, K, V, kq, vq, nullptr, nullptr, q, dq, score, awork, kwork, out, c.pos, c.n, c.floats);
+    auto check_piece = [&](bool is_f16, const Kvq8& kq_arg, const Kvq8& vq_arg,
+                           const uint16_t* kh_arg, const uint16_t* vh_arg,
+                           long long split, long long pos, int n, size_t floats) -> int {
+        const size_t cells = size_t(n) * kHeads * kDim;
+        const float scale = 1.f / 16.f;
+        const Kvq8 kq_off{kq_arg.codes ? kq_arg.codes + size_t(split) * kWidth : nullptr,
+                          kq_arg.scales ? kq_arg.scales + size_t(split) * (kWidth / 32) : nullptr, kq_arg.rs};
+        const Kvq8 vq_off{vq_arg.codes ? vq_arg.codes + size_t(split) * kWidth : nullptr,
+                          vq_arg.scales ? vq_arg.scales + size_t(split) * (kWidth / 32) : nullptr, vq_arg.rs};
+        const uint16_t* kh_off = kh_arg ? kh_arg + size_t(split) * kWidth : nullptr;
+        const uint16_t* vh_off = vh_arg ? vh_arg + size_t(split) * kWidth : nullptr;
+        const size_t halves = size_t(2048) * kWidth;
+        if (is_f16)
+            attend_batch(blas, dq, kh_arg, vh_arg, pos, n, score, kScore, awork, out, kDim, kHeads, kKvHeads, scale,
+                         nullptr, 0, 0, false, Kvq8{}, Kvq8{}, nullptr, nullptr, 0);
+        else
+            attend_batch(blas, dq, nullptr, nullptr, pos, n, score, kScore, awork, out, kDim, kHeads, kKvHeads, scale,
+                         nullptr, 0, 0, false, kq_arg, vq_arg, kwork, kwork + halves, halves);
+        const std::vector<float> ref = download(out, cells);
+
+        float *part = nullptr, *ml0 = nullptr, *ml1 = nullptr;
+        cudaMalloc(&part, cells * sizeof(float));
+        cudaMalloc(&ml0, 2 * size_t(n) * kHeads * sizeof(float));
+        cudaMalloc(&ml1, 2 * size_t(n) * kHeads * sizeof(float));
+        cudaMemset(out, 0, cells * sizeof(float));
+        const bool ok0 = is_f16 ? fattn_f16(dq, kh_arg, vh_arg, split - n, n, out, kDim, kHeads, kKvHeads, scale,
+                                            score, floats, nullptr, true, ml0)
+                                : fattn_q8(dq, kq_arg, vq_arg, split - n, n, out, kDim, kHeads, kKvHeads, scale,
+                                           score, floats, nullptr, true, ml0);
+        const bool ok1 = is_f16 ? fattn_f16(dq, kh_off, vh_off, pos - split, n, part, kDim, kHeads, kKvHeads, scale,
+                                            score, floats, nullptr, false, ml1)
+                                : fattn_q8(dq, kq_off, vq_off, pos - split, n, part, kDim, kHeads, kKvHeads, scale,
+                                           score, floats, nullptr, false, ml1);
+        merge_attn_piece(out, ml0, part, ml1, n, kHeads, kDim, nullptr);
+        const std::vector<float> fa = download(out, cells);
+        cudaFree(part), cudaFree(ml0), cudaFree(ml1);
+        if (cudaDeviceSynchronize() != cudaSuccess || !ok0 || !ok1) {
+            std::printf("FAIL %s piece split %lld pos %lld n %d: ok=%d,%d\n", is_f16 ? "f16" : "q8", split, pos, n,
+                        ok0, ok1);
+            return 1;
+        }
+        float most = 0.f, big = 0.f;
+        for (size_t i = 0; i < cells; ++i) {
+            const float d = std::fabs(fa[i] - ref[i]);
+            most = std::max(most, std::isnan(d) ? INFINITY : d);
+            big = std::max(big, std::fabs(ref[i]));
+        }
+        const float room = std::max(1.f, big);
+        const bool ok = most <= kRoomBatch * room;
+        std::printf("%s %s piece split %5lld pos %5lld n %4d: %.2e from attend_batch\n",
+                    ok ? "ok  " : "FAIL", is_f16 ? "f16" : "q8 ", split, pos, n, most);
+        return ok ? 0 : 1;
+    };
+    bad += check_piece(false, kq, vq, nullptr, nullptr, 4128, 4200, 357, few(357, 4096));
+    // unaligned `whole=true` must return false cleanly
+    if (fattn_q8(dq, kq, vq, 113 - 32, 32, out, kDim, kHeads, kKvHeads, 1.f / 16.f, score, kScore, nullptr, true,
+                 awork)) {
+        std::printf("FAIL: unaligned whole=true should return false\n");
+        ++bad;
+    }
     // the fp16 cache in place of the q8 one, which is freed first: the card may be shared with a running server
     cudaFree(kc), cudaFree(vc), cudaFree(ks), cudaFree(vs);
     K.fp16(), V.fp16();
     uint16_t *kh = upload(K.halves), *vh = upload(V.halves);
     for (const Case& c : cases)
         bad += check(blas, K, V, Kvq8{}, Kvq8{}, kh, vh, q, dq, score, awork, kwork, out, c.pos, c.n, c.floats);
+    bad += check_piece(true, Kvq8{}, Kvq8{}, kh, vh, 4128, 4200, 357, kScore);
+    bad += check_piece(true, Kvq8{}, Kvq8{}, kh, vh, 4096, 4096, 512, kScore);
     cublasDestroy(blas);
     cudaFree(kh), cudaFree(vh), cudaFree(dq), cudaFree(score), cudaFree(awork);
     cudaFree(kwork), cudaFree(out);

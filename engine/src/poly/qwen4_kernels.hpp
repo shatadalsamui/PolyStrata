@@ -122,7 +122,7 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
 /// For tests: false makes q4_qsa_attend() take the general batch kernel for eight query heads a KV head too, the
 /// code the eight-head instance stands in for, so the two can be compared bit for bit (default true).
 void q4_qsa_attend_g8(bool on);
-void q4_qsa_attend_q8_tc(bool on);   // SM80+ FP16 Tensor Core Q8_0 prompt attention (default true unless STRATA_QSA_Q8_TC=0)
+void q4_qsa_attend_q8_tc(bool on);   // SM80+ FP16 Tensor Core Q8_0/FP16 prompt attention (default true unless STRATA_QSA_Q8_TC=0)
 void q4_qsa_score_tiled(bool on);   // the tiled prompt kernel (default) or the warp-per-block one, for tests
 
 // ---- 4. MTP (blk.40) Input Fusion ----
@@ -146,6 +146,16 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                          float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
                          float eps, void* stream, float* snap_past = nullptr, float* snap_state = nullptr,
                          size_t stride = 0, unsigned snaps = 0);
+
+#if !defined(STRATA_GPU_METAL)
+/// Multi-sequence variant of q4_gdn_decode_fused for Engine::step() (replaces 2x q4_split_2d + conv4_silu_seqs +
+/// gdn_step_seqs_sigmoid + B.wo Q8_1 quant: 8 launches -> 3 launches across all sequences in one pass).
+void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                              const SeqStates& seqs_conv, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
+                              const float* dt, const float* a, const SeqStates& seqs_gdn, const float* o_norm,
+                              float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
+                              float eps, void* stream);
+#endif
 
 /// Fused Qwen4 GDN prefill prep + out kernels around gdn_mma for merged qkv_gate [rows, conv_dim + d_inner]
 /// and beta_alpha [rows, 2 * v_heads] (s_dim == 128, no snapshots): replaces 2x q4_split_2d + conv4_silu +

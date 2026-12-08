@@ -2793,7 +2793,8 @@ constexpr int FLASH256_SMEM = 2 * FLASH256_KEYS * FLASH256_ROW * int(sizeof(half
 template <int G>
 __global__ void __launch_bounds__(FLASH256_WARPS * WARP, 2)
 attn_flash256_kernel(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
-                     float* __restrict__ out, int rows, int n_head, int kv_heads, long long pos, float scale_log2) {
+                     float* __restrict__ out, int rows, int n_head, int kv_heads, long long pos, float scale_log2,
+                     bool whole = false, float* __restrict__ ml_out = nullptr) {
 #if STRATA_POLY_MMA
     constexpr int DIM = 256, KEYS = FLASH256_KEYS, ROW = FLASH256_ROW, TOKENS = kFlash256Tokens<G>;
     extern __shared__ __align__(16) half flash_sm[];
@@ -2818,13 +2819,14 @@ attn_flash256_kernel(const float* __restrict__ q, const half* __restrict__ kcach
             }
     float o[DIM / 8][4], m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
     for (int n = 0; n < DIM / 8; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
-    const long long hi = pos + min(t0 + TOKENS, rows);   // the block's tokens attend positions [0, hi)
+    const long long last = pos + rows - 1;
+    const long long hi = whole ? (pos + rows) : (pos + min(t0 + TOKENS, rows));   // the block's tokens attend positions [0, hi)
     const auto fetch = [&](half(*dst)[ROW], const half* src, long long k0) {
         for (int i = threadIdx.x; i < KEYS * DIM / 8; i += FLASH256_WARPS * WARP) {
             const int r = i / (DIM / 8), c = 8 * (i % (DIM / 8));
             const long long key = k0 + r;
-            const bool whole = key < hi;   // the others are zeros, which no weight reads
-            flash_copy(&dst[r][c], src + (whole ? (size_t(key) * kv_heads + g) * DIM + c : 0), whole);
+            const bool in_bounds = key < hi;   // the others are zeros, which no weight reads
+            flash_copy(&dst[r][c], src + (in_bounds ? (size_t(key) * kv_heads + g) * DIM + c : 0), in_bounds);
         }
         flash_commit();
     };
@@ -2847,10 +2849,10 @@ attn_flash256_kernel(const float* __restrict__ q, const half* __restrict__ kcach
         }
         __syncthreads();   // every warp has read the keys
         if (more) fetch(ks, kcache, k0 + KEYS);
-        const bool edge = k0 + KEYS > pos + t0;   // the block's first token sees none of the keys past it
+        const bool edge = k0 + KEYS > (whole ? last : pos + t0);   // keys past the token's causal bound or piece end
         float f[2];
         for (int i = 0; i < 2; ++i) {
-            const long long own = pos + tok[i];
+            const long long own = whole ? last : pos + tok[i];
             float mx = -INFINITY;
             for (int n = 0; n < KEYS / 8; ++n)
                 for (int j = 2 * i; j < 2 * i + 2; ++j) {
@@ -2899,12 +2901,18 @@ attn_flash256_kernel(const float* __restrict__ q, const half* __restrict__ kcach
         l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
         if (tok[i] >= rows) continue;
         float* y = out + (size_t(tok[i]) * n_head + head[i]) * DIM + 2 * tig;
+        const float inv_l = l[i] > 0.0f ? 1.0f / l[i] : 0.0f;
         for (int n = 0; n < DIM / 8; ++n)
-            *reinterpret_cast<float2*>(y + 8 * n) = make_float2(o[n][2 * i] / l[i], o[n][2 * i + 1] / l[i]);
+            *reinterpret_cast<float2*>(y + 8 * n) = make_float2(o[n][2 * i] * inv_l, o[n][2 * i + 1] * inv_l);
+        if (ml_out && tig == 0) {
+            const size_t ml_at = (size_t(tok[i]) * n_head + head[i]) * 2;
+            ml_out[ml_at + 0] = (l[i] > 0.0f && m[i] != -INFINITY) ? (m[i] * 0.6931471805599453f) : -INFINITY;
+            ml_out[ml_at + 1] = l[i];
+        }
     }
 #else
     (void) q, (void) kcache, (void) vcache, (void) out, (void) rows, (void) n_head, (void) kv_heads, (void) pos,
-        (void) scale_log2;   // never launched without the tensor cores
+        (void) scale_log2, (void) whole, (void) ml_out;   // never launched without the tensor cores
 #endif
 }
 
@@ -5368,7 +5376,7 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
             scale * 1.44269504f, window, ring, sinks);
         return;
     }
-    if (dim == 256 && (per == 8 || per == 16) && window == 0 && ring == 0 && !whole && !sinks && !ml_out &&
+    if (dim == 256 && (per == 8 || per == 16) && window == 0 && ring == 0 && !sinks &&
         kq8.codes == nullptr && vq8.codes == nullptr && !bias && kernels_ptx() >= 80) {
         const auto k = per == 8 ? attn_flash256_kernel<8> : attn_flash256_kernel<16>;
         const cudaError_t e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, FLASH256_SMEM);
@@ -5377,7 +5385,7 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
         const int tokens = per == 8 ? kFlash256Tokens<8> : kFlash256Tokens<16>;
         k<<<dim3(grid(rows, tokens), kv_heads), FLASH256_WARPS * WARP, FLASH256_SMEM, cs(stream)>>>(
             q, (const half*) kcache, (const half*) vcache, out, rows, n_head, kv_heads, (long long) pos,
-            scale * 1.44269504f);
+            scale * 1.44269504f, whole, ml_out);
         return;
     }
     const cublasHandle_t h = (cublasHandle_t) blas;
