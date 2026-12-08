@@ -1086,6 +1086,10 @@ void Qwen4::alloc_caches() {
 
     float* st = state_;
     int basin_idx = 0;
+    // Layers scored by the model's own QSA indexer never read BasinKV's block summary, so the summary
+    // is skipped for a *prefix* of the basin layer range. Track whether that prefix property holds.
+    int32_t n_basin_qsa = 0;
+    bool    basin_qsa_prefix = true;
     for (size_t si = 0; si < slots_.size(); ++si) {
         CacheSlot& S = slots_[si];
         Block& B = blocks_[(size_t) S.il];
@@ -1104,6 +1108,11 @@ void Qwen4::alloc_caches() {
             // --basinkv-qsa: keep the trunk QSA indexer's raw ring and pooled block keys resident across full context.
             // Excludes the MTP draft block (S.il == n_layer_), which uses BasinKV's lightweight Quest/Sphere lookahead.
             if (layer_uses_basinkv_qsa(S.il)) {
+                // Both a gap in the layer range and an unusable index block size make the skip unsafe:
+                // with `B.idx_block <= 0` the QSA selector no-ops, so Quest would have been the only
+                // selector left and the summary must stay.
+                if (S.basin_layer != n_basin_qsa || B.idx_block <= 0) basin_qsa_prefix = false;
+                ++n_basin_qsa;
                 S.idx_raw_ring = (float*) seq_alloc((size_t) kIdxRawRing * (size_t) idx_dim_ * sizeof(float),
                                                     "QSA indexer raw ring (BasinKV)");
                 const size_t qsa_blocks = (size_t) ((opt_.max_context + B.idx_block - 1) / B.idx_block);
@@ -1197,6 +1206,9 @@ void Qwen4::alloc_caches() {
         cfg.index_mode   = basinkv_parse_index_mode(opt_.basinkv_index);
         cfg.host_quant   = basinkv_parse_host_quant(opt_.basinkv_kv_quant);
         cfg.external_scores = basinkv_qsa_on() && idx_dim_ > 0 && n_qsa_ > 0;
+        // Layers [0, n_basin_qsa) are scored by the model's own indexer and never read the Quest/Sphere
+        // block summary; keeping one for them cost ~16 MiB per layer at 256K context for nothing.
+        cfg.summary_first_layer = (cfg.external_scores && n_basin_qsa > 0 && basin_qsa_prefix) ? n_basin_qsa : 0;
         cfg.device_id    = device_;
         basinkv_ = std::make_unique<BasinKvPool>();
         basinkv_->init(cfg);

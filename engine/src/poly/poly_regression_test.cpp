@@ -824,6 +824,176 @@ int main() {
         }
         expect(all_kv_ok, "#439: Inkling 2 accepts supported --kv formats (fp16, q8_0, and fp8/q4_0 on Ampere+)");
     }
+#if !defined(STRATA_GPU_METAL)
+    // WDDM --vram-pool ensure_vram_for_kv accounting (no double-counting of unmapped vpool_ handles already charged
+    // in dxgi_usage_bytes) + live 2-sequence --vram-pool KV growth past initial cover(1).
+    {
+        bool ok = false;
+        try {
+            // Windows 11 8 GB WDDM scenario (7,131 MiB DXGI budget, 6,620 MiB DXGI usage including 386 MiB of arena_
+            // handles just unmapped into vpool_, 256 MiB runtime shrink reserve, growing KV by 384 MiB):
+            // ext_more = 384 - min(386, 384) = 0, spare vpool = 2 MiB -> satisfies can_cover_need without false KvFull,
+            // whereas genuine external shortfall (only 128 MiB in vpool_, ext_more = 256 MiB -> 6620 + 256 + 256 =
+            // 7132 > 7131) still triggers ShrinkAndFree.
+            constexpr uint64_t kMiB = uint64_t(1) << 20;
+            VramBudgetConfig wcfg{};
+            wcfg.wddm_active = true;
+            wcfg.reserve_bytes = 256 * kMiB;
+            wcfg.grow_reserve_bytes = 512 * kMiB;
+            wcfg.wddm_floor_bytes = 256 * kMiB;
+            wcfg.arena_hysteresis_bytes = 64 * kMiB;
+
+            const uint64_t more_b = 384 * kMiB;
+            const uint64_t have_b = 386 * kMiB;
+            const uint64_t from_pool_b = std::min(have_b, more_b);
+            VramBudgetSnapshot s_covered{};
+            s_covered.dxgi_valid = true;
+            s_covered.dxgi_budget_bytes = 7131 * kMiB;
+            s_covered.dxgi_usage_bytes = 6620 * kMiB;
+            s_covered.cuda_free_bytes = 1100 * kMiB;
+            s_covered.vpool_bytes = have_b - from_pool_b;
+            s_covered.extra_need_bytes = more_b - from_pool_b;
+            const VramPressureDecision d_covered = evaluate_vram_budget(wcfg, s_covered);
+
+            const uint64_t short_have_b = 128 * kMiB;
+            const uint64_t short_from_b = std::min(short_have_b, more_b);
+            VramBudgetSnapshot s_short = s_covered;
+            s_short.vpool_bytes = short_have_b - short_from_b;
+            s_short.extra_need_bytes = more_b - short_from_b;
+            const VramPressureDecision d_short = evaluate_vram_budget(wcfg, s_short);
+
+            // Live 2-sequence --vram-pool VMM KV growth across read() + step() on Inkling 2 (kHead=8, kKv=4, kExp=8,
+            // max_context=8192 so kv_alloc uses VMM kv_grow and read(400) grows past initial cover(1)=256 rows).
+            const fs::path ink_vpool_path = tmp.path / "inkling2_vpool_kv.gguf";
+            {
+                constexpr uint32_t kL = 3, kE = 256, kV = 64, kFf = 256, kEx = 8, kU = 4, kH = 8, kKv = 4, kD = 128;
+                constexpr uint32_t kRel = 16, kTaps = 4, kWin = 16, kRank = 32;
+                const uint32_t swa[kL] = {1u, 1u, 0u};
+                GgufBuilder m;
+                m.add_str("general.architecture", "inkling2_loop");
+                m.add_u32("inkling2_loop.block_count", kL);
+                m.add_u32("inkling2_loop.embedding_length", kE);
+                m.add_u32("inkling2_loop.vocab_size", kV);
+                m.add_f32("inkling2_loop.attention.layer_norm_rms_epsilon", 1e-6f);
+                m.add_u32("inkling2_loop.expert_count", kEx);
+                m.add_u32("inkling2_loop.expert_used_count", kU);
+                m.add_u32("inkling2_loop.expert_feed_forward_length", kFf);
+                m.add_u32("inkling2_loop.attention.head_count", kH);
+                m.add_u32("inkling2_loop.attention.head_count_kv", kKv);
+                m.add_u32("inkling2_loop.attention.key_length", kD);
+                m.add_u32("inkling2_loop.attention.value_length", kD);
+                m.add_u32("inkling2_loop.attention.relative_length", kRel);
+                m.add_f32("inkling2_loop.attention.qk_clip", 1.0f);
+                m.add_f32("inkling2_loop.attention.relative_clip", 1.0f);
+                m.add_u32("inkling2_loop.attention.log_scale_floor", 1u);
+                m.add_f32("inkling2_loop.attention.log_scale_alpha", 0.0f);
+                m.add_u32("inkling2_loop.attention.sliding_window", kWin);
+                m.add_u32("inkling2_loop.shortconv.l_cache", kTaps);
+                m.add_u32("inkling2_loop.attn_res.block_size", 1u);
+                m.add_f32("inkling2_loop.activation.situ_beta", 1.0f);
+                m.add_f32("inkling2_loop.activation.situ_linear_beta", 0.0f);
+                m.add_u32("inkling2_loop.loop.start", 1u);
+                m.add_u32("inkling2_loop.loop.end", 2u);
+                m.add_u32("inkling2_loop.loop.count", 2u);
+                m.add_u32("inkling2_loop.loop.gate_rank", kRank);
+                m.add_u32_arr("inkling2_loop.attention.sliding_window_pattern", {swa[0], swa[1], swa[2]});
+                m.add_q8_0_tensor("token_embd.weight", {kE, kV}, 0x101u);
+                m.add_q8_0_tensor("output.weight", {kE, kV}, 0x202u);
+                m.add_f32_tensor("token_embd_norm.weight", {kE}, 1.0f);
+                m.add_f32_tensor("output_res_query.weight", {kE}, 0.0f);
+                m.add_f32_tensor("output_norm.weight", {kE}, 1.0f);
+                const char* ctrl_names[4] = {"q", "k", "v", "ffn"};
+                for (uint32_t il = 0; il < kL; ++il) {
+                    const std::string p = "blk." + std::to_string(il) + ".";
+                    const uint32_t hq = kH * kD, kv = kKv * kD, sd = 0x1000u + il * 31u;
+                    m.add_q8_0_tensor(p + "attn_q.weight", {kE, hq}, sd + 1u);
+                    m.add_q8_0_tensor(p + "attn_k.weight", {kE, kv}, sd + 2u);
+                    m.add_q8_0_tensor(p + "attn_v.weight", {kE, kv}, sd + 3u);
+                    m.add_q8_0_tensor(p + "attn_output.weight", {hq, kE}, sd + 4u);
+                    m.add_q8_0_tensor(p + "attn_gate.weight", {kE, hq}, sd + 5u);
+                    m.add_q8_0_tensor(p + "attn_rel.weight", {kE, kRel * kH}, sd + 6u);
+                    m.add_q8_0_tensor(p + "attn_sink_proj.weight", {kE, kH}, sd + 7u);
+                    m.add_f32_tensor(p + "attn_q_clip.weight", {kD, kH}, 1.0f);
+                    m.add_f32_tensor(p + "attn_rel_clip.weight", {kRel, kH}, 1.0f);
+                    m.add_f32_tensor(p + "attn_rel_bias.weight", {kRel, kWin}, 0.0f);
+                    m.add_f32_tensor(p + "attn_k_conv.weight", {kTaps, kv}, 0.0f);
+                    m.add_f32_tensor(p + "attn_v_conv.weight", {kTaps, kv}, 0.0f);
+                    m.add_f32_tensor(p + "attn_post_conv.weight", {kTaps, kE}, 0.0f);
+                    m.add_f32_tensor(p + "ffn_post_conv.weight", {kTaps, kE}, 0.0f);
+                    if (swa[il]) {
+                        m.add_f32_tensor(p + "attn_norm.weight", {kE}, 1.0f);
+                    } else {
+                        m.add_f32_tensor(p + "attn_q_inp_norm.weight", {kE}, 1.0f);
+                        m.add_f32_tensor(p + "attn_k_inp_norm.weight", {kE}, 1.0f);
+                        m.add_f32_tensor(p + "attn_v_inp_norm.weight", {kE}, 1.0f);
+                        m.add_q8_0_tensor(p + "attn_k_conv_proj.weight", {kE, kTaps * kKv}, sd + 8u);
+                        m.add_q8_0_tensor(p + "attn_v_conv_proj.weight", {kE, kTaps * kKv}, sd + 9u);
+                    }
+                    if (il > 0) m.add_f32_tensor(p + "attn_res_query.weight", {kE, swa[il] ? 1u : 3u}, 0.0f);
+                    m.add_f32_tensor(p + "ffn_res_query.weight", {kE}, 0.0f);
+                    m.add_f32_tensor(p + "ffn_norm.weight", {kE}, 1.0f);
+                    if (il >= 1u && il < 2u) {
+                        m.add_f32_tensor(p + "loop_msg_query.weight", {kE, 4u}, 0.0f);
+                        for (const char* cn : ctrl_names) {
+                            const std::string pre = p + "loop_" + cn + "_ctrl_";
+                            m.add_f32_tensor(pre + "down.weight", {2 * kE, kRank}, 0.0f);
+                            m.add_f32_tensor(pre + "gain.weight", {kRank, kE}, 0.0f);
+                            m.add_f32_tensor(pre + "forget.weight", {kRank, kE}, 0.0f);
+                        }
+                    }
+                    m.add_f32_tensor(p + "ffn_gate_inp.weight", {kE, kEx}, 0.0f);
+                    m.add_q8_0_tensor(p + "ffn_gate_up_exps.weight", {kE, 2 * kFf, kEx}, sd + 10u);
+                    m.add_q8_0_tensor(p + "ffn_down_exps.weight", {kFf, kE, kEx}, sd + 11u);
+                }
+                m.write(ink_vpool_path);
+            }
+
+            Options o;
+            o.model = ink_vpool_path.string();
+            o.max_context = 8192;
+            o.prompt_batch = 512;
+            o.graphs = true;
+            o.kv_grow = true;
+            o.vram_pool = true;
+            o.vram_reserve_mib = 512;
+            o.ram_experts_mib = -1;
+            o.threads = 4;
+            o.batch = 2;
+            o.kv_format = default_kv;
+
+            std::vector<int32_t> long_a(400), long_b(400);
+            for (size_t i = 0; i < long_a.size(); ++i) long_a[i] = (int32_t) ((i * 3 + 1) % 60);
+            for (size_t i = 0; i < long_b.size(); ++i) long_b[i] = (int32_t) ((i * 5 + 2) % 60);
+            const int32_t dec_a[4] = {4, 12, 20, 28};
+            const int32_t dec_b[4] = {6, 13, 22, 31};
+
+            auto eng = Engine::open(o);
+            eng->bind(1);
+            eng->reset();
+            const bool ra = eng->read(long_a.data(), (int) long_a.size());
+            eng->end_read();
+            eng->bind(2);
+            eng->reset();
+            const bool rb = eng->read(long_b.data(), (int) long_b.size());
+            eng->end_read();
+            const int seqs[2] = {1, 2};
+            for (int s = 0; s < 4; ++s) {
+                const int32_t feed[2] = {dec_a[s], dec_b[s]};
+                eng->step(seqs, feed, 2);
+            }
+            bool finite_out = ra && rb;
+            for (int r = 0; r < 2; ++r)
+                for (int v = 0; v < eng->n_vocab(); ++v)
+                    finite_out = finite_out && std::isfinite(eng->logits_of(r)[v]);
+            ok = d_covered.can_cover_need && d_covered.action != VramPressureAction::ShrinkAndFree &&
+                 !d_short.can_cover_need && d_short.action == VramPressureAction::ShrinkAndFree &&
+                 finite_out && cudaGetLastError() == cudaSuccess;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  Inkling2 vram-pool KV growth test threw: %s\n", e.what());
+        }
+        expect(ok, "Inkling 2 --vram-pool WDDM vpool_ KV growth accounting & 2-seq KV growth succeed");
+    }
+#endif
 
     // 4. #483 / #418: route_rows() never emits sentinel n_expert=128 on all-NaN logits.
     {

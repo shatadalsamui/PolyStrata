@@ -1574,17 +1574,27 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
 #endif
     if (more == 0) return true;
     const VramBudgetConfig cfg = vram_budget_config();
-    VramBudgetSnapshot snap = query_vram_snapshot(more, /*force=*/true);
-    VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
+    VramBudgetSnapshot snap{};
+    VramPressureDecision dec{};
 
     if (pool_on_) {
+        // Unmapped vpool_ handles are already allocated from CUDA VRAM and (once created/unmapped from arena_ on
+        // Windows WDDM) already charged in snap.dxgi_usage_bytes: only the shortfall beyond vpool_bytes() requires
+        // new OS/CUDA VRAM headroom, while only handles beyond `more` are spare to cuMemRelease().
+        const auto refresh_pool_budget = [&]() {
+            const size_t have = vpool_bytes();
+            const size_t from_pool = std::min(have, more);
+            snap = query_vram_snapshot(more - from_pool, /*force=*/true);
+            snap.vpool_bytes = have - from_pool;
+            dec = evaluate_vram_budget(cfg, snap);
+        };
+        refresh_pool_budget();
         if (allow_reclaim) {
             if (!held && dec.action == VramPressureAction::ShrinkAndFree && vpool_bytes() > more) {
                 const size_t rel_target = std::min(vpool_bytes() - more, (size_t) dec.shrink_target_bytes);
                 if (rel_target > 0) {
                     vpool_release(rel_target);
-                    snap = query_vram_snapshot(more, /*force=*/true);
-                    dec = evaluate_vram_budget(cfg, snap);
+                    refresh_pool_budget();
                 }
             }
             if ((more > vpool_bytes() || dec.action == VramPressureAction::ShrinkAndFree) && carry_lent_) {
@@ -1596,8 +1606,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
                 const size_t freed = vpool_bytes() > before ? vpool_bytes() - before : 0;
                 const size_t used = more > before ? std::min(more - before, freed) : 0;
                 carry_cut_ -= std::min(carry_cut_, used);
-                snap = query_vram_snapshot(more, /*force=*/true);
-                dec = evaluate_vram_budget(cfg, snap);
+                refresh_pool_budget();
             }
             const size_t need_pool = more > vpool_bytes() ? more - vpool_bytes() : 0;
             // A claimed pool's handles are allocated already: the card and Windows count them as used whether or not
@@ -1610,8 +1619,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
             const size_t need_shrink = held ? need_pool : std::max(need_pool, (size_t) dec.shrink_target_bytes);
             if (exp_ && need_shrink > 0 && arena_.mapped > 0) {
                 shrink_cache(need_shrink);
-                snap = query_vram_snapshot(more, /*force=*/true);
-                dec = evaluate_vram_budget(cfg, snap);
+                refresh_pool_budget();
             }
             if (more > vpool_bytes() && stage_lent_) {
                 if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
@@ -1628,23 +1636,20 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
                 const size_t freed = vpool_bytes() > before ? vpool_bytes() - before : 0;
                 const size_t used = more > before ? std::min(more - before, freed) : 0;
                 stage_cut_ -= std::min(stage_cut_, used);
-                snap = query_vram_snapshot(more, /*force=*/true);
-                dec = evaluate_vram_budget(cfg, snap);
+                refresh_pool_budget();
             }
             if (!held && dec.action == VramPressureAction::ShrinkAndFree && vpool_bytes() > more) {
                 const size_t rel_target = std::min(vpool_bytes() - more, (size_t) dec.shrink_target_bytes);
                 if (rel_target > 0) {
                     vpool_release(rel_target);
-                    snap = query_vram_snapshot(more, /*force=*/true);
-                    dec = evaluate_vram_budget(cfg, snap);
+                    refresh_pool_budget();
                 }
             }
             if (more > vpool_bytes() && pool_claimed_ && dec.can_cover_need) {
                 size_t claimed = 0;
                 const size_t target_pool = std::max(pool_cap_bytes_, vpool_bytes() + (more - vpool_bytes()));
                 vpool_claim_to_budget(dec.effective_margin_bytes, target_pool, claimed);
-                snap = query_vram_snapshot(more, /*force=*/true);
-                dec = evaluate_vram_budget(cfg, snap);
+                refresh_pool_budget();
             }
         }
 #if defined(STRATA_USE_HIP)
@@ -1653,19 +1658,23 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
         if (pool_claimed_ && vpool_bytes() < more) return false;
 #endif
         if (!dec.can_cover_need) {
+            const size_t from_vpool = std::min(vpool_bytes(), more);
+            const size_t ext_more = more - from_vpool;
             const uint64_t hard_floor = std::min<uint64_t>(dec.effective_margin_bytes, uint64_t(256) << 20);
             if (!cfg.ignore_dxgi_budget && snap.dxgi_valid &&
-                vram_saturating_add(snap.dxgi_usage_bytes, vram_saturating_add(hard_floor, more)) >
+                vram_saturating_add(snap.dxgi_usage_bytes, vram_saturating_add(hard_floor, ext_more)) >
                     snap.dxgi_budget_bytes) {
                 return false;
             }
-            const size_t from_vpool = std::min(vpool_bytes(), more);
-            if (snap.cuda_free_bytes < (more - from_vpool) + std::min<uint64_t>(hard_floor, uint64_t(64) << 20)) {
+            if (snap.cuda_free_bytes < ext_more + std::min<uint64_t>(hard_floor, uint64_t(64) << 20)) {
                 return false;
             }
         }
         return true;
     }
+
+    snap = query_vram_snapshot(more, /*force=*/true);
+    dec = evaluate_vram_budget(cfg, snap);
 
     if (allow_reclaim && (exp_ || carry_lent_ || stage_lent_)) {
         size_t held = arena_.mapped + other_rows();
