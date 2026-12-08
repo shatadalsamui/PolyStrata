@@ -574,6 +574,7 @@ void test_qsa_g8_bits(std::mt19937& rng) {
             const size_t part_floats = 16ull * n_head * 33 * (dim + 2);
             float* d_part = nullptr;
             ck(cudaMalloc(&d_part, part_floats * 4), "m");
+            q4_qsa_attend_q8_tc(false);
             for (const int test_rows : {rows, 8}) {
                 for (const bool g8 : {true, false}) {
                     q4_qsa_attend_g8(g8);
@@ -588,6 +589,7 @@ void test_qsa_g8_bits(std::mt19937& rng) {
                 const size_t n_check = (size_t) test_rows * n_head * dim;
                 for (size_t i = 0; i < n_check; ++i, ++checked) differ += std::memcmp(&out8[i], &outg[i], 4) != 0;
             }
+            q4_qsa_attend_q8_tc(true);
             cudaFree(d_part);
             cudaFree(d_q); cudaFree(d_out); cudaFree(d_kf); cudaFree(d_vf); cudaFree(d_kc); cudaFree(d_vc);
             cudaFree(d_ks); cudaFree(d_vs); cudaFree(d_sel); cudaFree(d_cnt);
@@ -598,6 +600,71 @@ void test_qsa_g8_bits(std::mt19937& rng) {
         std::exit(1);
     }
     std::printf("PASS qsa_g8_bits (eight heads a KV head: %d outputs, the general kernel's bits)\n", checked);
+}
+
+void test_qsa_q8_tc(std::mt19937& rng, cudaStream_t st) {
+    const int dim = 256, n_head = 16, n_kv = 2, rows = 23, sel_cap = 160, n_cells = 192;
+    const int lens[23] = {0, 1, 3, 7, 15, 16, 17, 29, 31, 32, 33, 47, 48, 49, 63, 64, 65, 79, 95, 97, 113, 127, 131};
+    auto q = rand_vec((size_t) rows * n_head * dim, rng, 0.5f);
+    std::vector<int8_t> kc((size_t) n_cells * n_kv * dim), vc((size_t) n_cells * n_kv * dim);
+    std::vector<uint16_t> ks((size_t) n_cells * n_kv * (dim >> 5)), vs((size_t) n_cells * n_kv * (dim >> 5));
+    for (int8_t& c : kc) c = (int8_t) ((int) (rng() % 255) - 127);
+    for (int8_t& c : vc) c = (int8_t) ((int) (rng() % 255) - 127);
+    auto ks_f = rand_vec(ks.size(), rng, 0.03f);
+    auto vs_f = rand_vec(vs.size(), rng, 0.03f);
+    for (size_t i = 0; i < ks.size(); ++i) {
+        const __half kh = __float2half(ks_f[i]), vh = __float2half(vs_f[i]);
+        std::memcpy(&ks[i], &kh, 2);
+        std::memcpy(&vs[i], &vh, 2);
+    }
+    std::vector<int32_t> sel((size_t) rows * sel_cap, -1), cnt(rows);
+    for (int r = 0; r < rows; ++r) {
+        cnt[r] = lens[r];
+        for (int j = 0; j < lens[r]; ++j) sel[(size_t) r * sel_cap + j] = (j * 11 + r * 5) % (n_cells * 2);
+    }
+    float *d_q = nullptr, *d_out = nullptr;
+    int8_t *d_kc = nullptr, *d_vc = nullptr;
+    uint16_t *d_ks = nullptr, *d_vs = nullptr;
+    int32_t *d_sel = nullptr, *d_cnt = nullptr;
+    ck(cudaMalloc(&d_q, q.size() * 4), "m");
+    ck(cudaMalloc(&d_out, q.size() * 4), "m");
+    ck(cudaMalloc(&d_kc, kc.size()), "m");
+    ck(cudaMalloc(&d_vc, vc.size()), "m");
+    ck(cudaMalloc(&d_ks, ks.size() * 2), "m");
+    ck(cudaMalloc(&d_vs, vs.size() * 2), "m");
+    ck(cudaMalloc(&d_sel, sel.size() * 4), "m");
+    ck(cudaMalloc(&d_cnt, cnt.size() * 4), "m");
+    ck(cudaMemcpy(d_q, q.data(), q.size() * 4, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(d_kc, kc.data(), kc.size(), cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(d_vc, vc.data(), vc.size(), cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(d_ks, ks.data(), ks.size() * 2, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(d_vs, vs.data(), vs.size() * 2, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(d_sel, sel.data(), sel.size() * 4, cudaMemcpyHostToDevice), "c");
+    ck(cudaMemcpy(d_cnt, cnt.data(), cnt.size() * 4, cudaMemcpyHostToDevice), "c");
+    Kvq8 kq, vq;
+    kq.codes = d_kc; kq.scales = d_ks;
+    vq.codes = d_vc; vq.scales = d_vs;
+    const float scale = 1.0f / std::sqrt((float) dim);
+    std::vector<float> out_tc(q.size()), out_simt(q.size());
+    q4_qsa_attend_q8_tc(true);
+    q4_qsa_attend(d_q, nullptr, nullptr, kq, vq, d_sel, sel_cap, d_cnt, d_out, nullptr, 0,
+                  dim, n_head, n_kv, rows, scale, n_cells, st);
+    ck(cudaStreamSynchronize(st), "tc");
+    ck(cudaMemcpy(out_tc.data(), d_out, out_tc.size() * 4, cudaMemcpyDeviceToHost), "c");
+    q4_qsa_attend_q8_tc(false);
+    q4_qsa_attend(d_q, nullptr, nullptr, kq, vq, d_sel, sel_cap, d_cnt, d_out, nullptr, 0,
+                  dim, n_head, n_kv, rows, scale, n_cells, st);
+    ck(cudaStreamSynchronize(st), "simt");
+    ck(cudaMemcpy(out_simt.data(), d_out, out_simt.size() * 4, cudaMemcpyDeviceToHost), "c");
+    q4_qsa_attend_q8_tc(true);
+    cudaFree(d_q); cudaFree(d_out); cudaFree(d_kc); cudaFree(d_vc);
+    cudaFree(d_ks); cudaFree(d_vs); cudaFree(d_sel); cudaFree(d_cnt);
+    const float md = max_diff(out_tc, out_simt);
+    if (md > 2e-3f || !std::isfinite(md)) {
+        std::fprintf(stderr, "FAIL qsa_q8_tc: max_diff=%.3e (> 2e-3)\n", md);
+        std::exit(1);
+    }
+    std::printf("PASS qsa_q8_tc (max_diff=%.3e vs exact SIMT)\n", md);
 }
 
 void test_gdn_sigmoid(std::mt19937& rng) {
@@ -3190,6 +3257,7 @@ int main() {
     test_ple_kernels(rng);
     test_qsa_kernels(rng);
     test_qsa_g8_bits(rng);
+    test_qsa_q8_tc(rng, st);
     test_qsa_score_tiled_bits(rng, st);
     test_qsa_topk_exact(rng, st);
     test_qsa_score_bits(rng);
