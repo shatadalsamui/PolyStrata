@@ -38,6 +38,7 @@
 namespace strata {
 struct TensorInfo;
 struct MetaValue;
+class GgufFile;
 }
 
 namespace strata::poly {
@@ -68,6 +69,8 @@ struct Options {
     bool metal_balanced = true;
 #endif
     std::string model;
+    std::vector<std::string> shards;  ///< --shard PATH (repeatable): further GGUF files of the
+                                      ///< model, for renamed or metadata-stripped splits
     int max_context = 8192;
     int threads = 0;              ///< 0: the CPUs this process may use
     std::string pin_workers;      ///< the CPU threads' CPUs: "" or "off" none (the system places them), "auto"
@@ -135,6 +138,8 @@ struct Options {
     bool ple_direct = false;      ///< --ple-direct (opt-in, not Metal): a qwen4exp PLE n-gram table read row by row from
                                   ///< disk through the Direct row reader (the Flash Next engine's own); by default the
                                   ///< table is mapped on host, as before
+    std::string ple_gguf;         ///< --ple-gguf PATH (opt-in, qwen4exp): take per_layer_token_embd.weight from this
+                                  ///< GGUF instead of the model's shards (format and width read from the file)
     bool freeze_experts = false;  ///< the experts' split held still for the whole run, as STRATA_FREEZE_EXPERTS=1
 #if defined(STRATA_GPU_METAL)
     KvFmt kv_format = KvFmt::kAuto;   ///< Q8 for compatible Qwen35MoE geometry, otherwise fp16
@@ -260,7 +265,9 @@ struct Stats {
     int64_t deferred_experts = 0;  ///< CPU-missed experts deferred to the next MoE step by Options::defer_rank
     int64_t ahead_sent = 0, ahead_used = 0;   ///< experts uploaded ahead of their layer (vram_ahead()), and run so
     int64_t tmac_cpu_experts = 0;  ///< CPU experts computed through T-MAC bit-plane LUT kernels
-    double cpu_ms = 0, route_wait_ms = 0;
+    int64_t htod_bytes = 0;        ///< expert weight bytes transferred host-to-device (staging, ahead, swaps)
+    int64_t htod_count = 0;        ///< number of expert HtoD transfer batches/uploads
+    double cpu_ms = 0, route_wait_ms = 0, stage_wait_ms = 0;
 };
 
 /// The most likely token of n logits: the first of the largest.
@@ -270,7 +277,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 4;
+constexpr uint32_t kPolyEngineAbiRev = 5;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -661,6 +668,9 @@ protected:
     virtual void reset_call() {}
     /// Optional host hook called in run() and step() after r_ (and at_) upload, before any layer or CUDA Graph launch.
     virtual void begin_step(const int32_t* tokens, int n) { (void) tokens; (void) n; }
+    /// A read's tokens, all of them, before its first call (read(), one sequence at pos_): an architecture may start
+    /// fetching what the calls will need of them.
+    virtual void read_begins(const int32_t* tokens, int n) { (void) tokens; (void) n; }
     /// Optional hook called by copy_seq() to duplicate any architecture-private per-sequence host state.
     virtual void on_copy_seq(int from, int to) { (void) from; (void) to; }
     /// Optional architecture lifecycle hooks (no-op by default; used by opt-in BasinKV).
@@ -716,6 +726,9 @@ protected:
     /// Bytes of the model's files the architecture reads straight from disk, with no page cache (Qwen4's PLE n-gram
     /// table through the Direct reader): they are not RAM the files need, which fill_expert_cache()'s reserve counts.
     virtual size_t direct_file_bytes() const { return 0; }
+    /// Bytes of external architecture-owned files outside gg_/dg_ (e.g. Qwen4's --ple-gguf), so fill_expert_cache()
+    /// accounts for them in RAM-tightness checks.
+    virtual size_t extra_file_bytes() const { return 0; }
     /// follow(): the tokens over which an expert's recent uses halve (kSwapHalf for every family but Inkling 2).
     virtual int swap_half() const;
     /// Options::expert_swaps when it is not given (-1): the uploads on their way into the cache at a time.
@@ -1577,6 +1590,8 @@ protected:
     int n_swap_ = 0, n_trade_ = 0;
     size_t slot_max_ = 0;            ///< the largest expert of the cache
     void* swap_st_ = nullptr;        ///< the stream of their uploads
+    std::atomic<int64_t> swap_htod_bytes_{0};
+    std::atomic<int64_t> swap_htod_count_{0};
     std::thread follower_;
     static constexpr int kSwapPins = 2;
     uint8_t* swap_pin_[kSwapPins] = {};   ///< the follower's pinned buffers (follow_loop())

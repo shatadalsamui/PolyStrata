@@ -2578,12 +2578,14 @@ template void verify_poly_engine_abi<sizeof(Options), sizeof(Layer), sizeof(Stat
 
 // The engine for a model file: its general.architecture says which.
 std::unique_ptr<Engine> Engine::open(const Options& o) {
-    const Shards file(o.model);
+    const Shards file(o.model, o.shards, !o.ple_gguf.empty());
     const MetaValue* arch = file.get("general.architecture");
     const std::string name = arch ? arch->s : std::string();
     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
     const bool qwen35 = name == "qwen35moe" || name == "clover_moe";
     const bool qwen4 = name == "qwen4exp";
+    if (!o.ple_gguf.empty() && !qwen4)
+        throw std::runtime_error("--ple-gguf is supported only for qwen4exp; this is a '" + name + "' model");
     if (o.kv_format == KvFmt::kQ8_0 && !qwen35 && !qwen4 && name != "kolibri1" && name != "flint" && name != "lfm2moe" &&
         name != "laguna" && name != "inkling2_loop" &&
         name != "inkling2")
@@ -2942,7 +2944,7 @@ void Engine::fill_expert_cache() {
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     // (not what the architecture reads from its file with no page cache, direct_file_bytes(): it takes no RAM)
-    const size_t all_files = gg_->bytes() + (dg_ ? dg_->bytes() : 0);
+    const size_t all_files = gg_->bytes() + (dg_ ? dg_->bytes() : 0) + extra_file_bytes();
     const size_t ram = ram_available(), files = all_files - std::min(all_files, direct_file_bytes());
     ram_tight_ = ram > 0 && files + (5ULL << 30) > ram;
     // 256 MiB at least, whatever was asked: the launches recorded later take theirs out of the reserve (mind_vram())
@@ -3928,6 +3930,10 @@ void Engine::follow_loop() {
             err = cudaMemcpyAsync(spare, s->slot, L.slot_bytes, cudaMemcpyDeviceToHost, cs(swap_st_));
         if (err == cudaSuccess && mirrored) {
             err = cudaMemcpyAsync(s->slot, mirrored, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cs(swap_st_));
+            if (err == cudaSuccess) {
+                swap_htod_bytes_.fetch_add((int64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);
+                swap_htod_count_.fetch_add(1, std::memory_order_relaxed);
+            }
         } else if (err == cudaSuccess && (err = cudaEventSynchronize((cudaEvent_t) swap_pin_ev_[b])) == cudaSuccess) {
             // h's last upload has left it
             const auto get = [&](uint8_t* dst, const uint8_t* src, size_t n) {
@@ -3941,6 +3947,10 @@ void Engine::follow_loop() {
                 get(h + gu2, L.exp_down + e * L.d_bytes, L.d_bytes);
             }
             err = cudaMemcpyAsync(s->slot, h, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cs(swap_st_));
+            if (err == cudaSuccess) {
+                swap_htod_bytes_.fetch_add((int64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);
+                swap_htod_count_.fetch_add(1, std::memory_order_relaxed);
+            }
         }
         if (err == cudaSuccess) {
             if (takes >= 0) {
@@ -4249,7 +4259,7 @@ void Engine::load(const Options& o) {
     if (requested_stream_stage)
         std::fprintf(stderr, "strata-poly: STRATA_POLY_STREAM_STAGE: %s\n",
                      stream_stage_ ? "streaming CPU stores for expert staging" : "unsupported CPU build; stock copies");
-    gg_ = std::make_unique<Shards>(opt_.model);
+    gg_ = std::make_unique<Shards>(opt_.model, opt_.shards, !opt_.ple_gguf.empty());
     const auto is_external_draft = [](const std::string& p) {
         auto ends_ci = [&](const char* suf) {
             const size_t sl = std::strlen(suf);
@@ -4282,6 +4292,8 @@ void Engine::load(const Options& o) {
         const bool is_qwen4 = ga && ga->s == "qwen4exp";
         if ((!opt_.draft_vocab_file.empty() || opt_.draft_head_q4) && !is_qwen4)
             throw std::runtime_error("--draft-vocab-file and --draft-head-q4 are supported only for qwen4exp");
+        if (!opt_.ple_gguf.empty() && !is_qwen4)
+            throw std::runtime_error("--ple-gguf is supported only for qwen4exp");
     }
 #if defined(STRATA_GPU_METAL)
     std::fprintf(stderr, "strata-poly: Metal optimize=%s memory=%s kv=%s\n",
@@ -5783,8 +5795,9 @@ bool Engine::read_file(uint8_t* dst, const uint8_t* src, size_t n, bool copy) co
 }
 
 const Stats& Engine::stats() const {
-    if (!next_) return stats_;
     all_stats_ = stats_;   // the tokens are counted once
+    all_stats_.htod_bytes += swap_htod_bytes_.load(std::memory_order_relaxed);
+    all_stats_.htod_count += swap_htod_count_.load(std::memory_order_relaxed);
     for (const Engine* e = next_.get(); e; e = e->next_.get()) {
         const Stats& s = e->stats_;
         all_stats_.gpu_experts += s.gpu_experts;
@@ -5797,8 +5810,11 @@ const Stats& Engine::stats() const {
         all_stats_.ahead_sent += s.ahead_sent;
         all_stats_.ahead_used += s.ahead_used;
         all_stats_.tmac_cpu_experts += s.tmac_cpu_experts;
+        all_stats_.htod_bytes += s.htod_bytes + e->swap_htod_bytes_.load(std::memory_order_relaxed);
+        all_stats_.htod_count += s.htod_count + e->swap_htod_count_.load(std::memory_order_relaxed);
         all_stats_.cpu_ms += s.cpu_ms;
         all_stats_.route_wait_ms += s.route_wait_ms;
+        all_stats_.stage_wait_ms += s.stage_wait_ms;
     }
     return all_stats_;
 }
@@ -6178,6 +6194,8 @@ void Engine::vram_ahead(int j, int n, size_t part) {
     g.here = 0;
     g.il = j;
     stats_.ahead_sent += g.n;
+    stats_.htod_bytes += (int64_t) g.n * (int64_t) (L.gu2() + L.d_bytes);
+    stats_.htod_count += g.n;
 }
 
 bool Engine::up_busy() const { return up_last_ && cudaEventQuery((cudaEvent_t) up_last_) == cudaErrorNotReady; }
@@ -8093,6 +8111,8 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         const auto piece = [&](const void* src, void* dst, size_t n) {
             if (!dma && (((uintptr_t) src | (uintptr_t) dst) % 16) == 0 && n % 16 == 0) q[k++] = {src, dst, n, 0};
             else ck(cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, cs(stream)), "expert staging");
+            stats_.htod_bytes += (int64_t) n;
+            ++stats_.htod_count;
         };
         stage_rest_.clear();
         for (int j = 0; j < m; ++j) {
@@ -8121,7 +8141,9 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         stage_turn_ ^= 1;
         uint8_t* h = h_stage_[stage_turn_];
         const cudaEvent_t left = (cudaEvent_t) ev_stage_[stage_turn_];
+        const Clock::time_point tw = Clock::now();
         ck(cudaEventSynchronize(left), "expert staging");
+        stats_.stage_wait_ms += ms_since(tw);
         // Under the RAM budget an expert outside kept_ comes from its pool_ slot, or else from the file, not the
         // mapping (read_file()).  Nothing takes a slot while a prompt batch is read.
         const int il = (int) (&L - layers_.data());
@@ -8148,6 +8170,8 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         ck(cudaMemcpyAsync(sb + down_at + (size_t) j0 * L.d_bytes, h + c * step, c * L.d_bytes,
                            cudaMemcpyHostToDevice, cs(stream)),
            "expert staging");
+        stats_.htod_bytes += (int64_t) (c * (step + L.d_bytes));
+        stats_.htod_count += 2;
         ck(cudaEventRecord(left, cs(stream)), "expert staging");
     }
     ck(cudaMemsetAsync(sb + down_at + (size_t) m * L.d_bytes, 0, kTail, cs(stream)), "expert staging");
@@ -8165,7 +8189,9 @@ void Engine::stage_rest(const Layer& L, const int32_t* experts, const std::vecto
         const size_t c = std::min((size_t) per, which.size() - i0);
         stage_turn_ ^= 1;
         uint8_t* h = h_stage_[stage_turn_];
+        const Clock::time_point tw = Clock::now();
         ck(cudaEventSynchronize((cudaEvent_t) ev_stage_[stage_turn_]), "expert staging");
+        stats_.stage_wait_ms += ms_since(tw);
         (alone ? *stagers_ : *workers_).run((int) c, [&](int i) {
             const size_t e = (size_t) experts[which[i0 + (size_t) i]];
             uint8_t* d = h + (size_t) i * one;
@@ -8180,6 +8206,8 @@ void Engine::stage_rest(const Layer& L, const int32_t* experts, const std::vecto
                                cs(stream)),
                "expert staging");
         }
+        stats_.htod_bytes += (int64_t) (c * one);
+        stats_.htod_count += (int64_t) (2 * c);
         ck(cudaEventRecord((cudaEvent_t) ev_stage_[stage_turn_], cs(stream)), "expert staging");
     }
 }
@@ -11291,6 +11319,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     }
     hold(lead);
     cover(pos_ + n);
+    if (n_co == 0) read_begins(tokens, n);
     // On several cards, each reads through its own layers and hands the rows on, and `turn` hears of a card's
     // turns as its share of the model's layers: [lo_, to).
     const std::function<bool(int, int)>* asked = turn;
