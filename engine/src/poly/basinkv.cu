@@ -1897,9 +1897,28 @@ __global__ void materialize_range_int8_kernel(
         const int64_t src_base = (bidx * B + off) * D;
         const float ks = cpu_sk[bidx * B + off];
         const float vs = cpu_sv[bidx * B + off];
-        for (int32_t d = threadIdx.x; d < D; d += blockDim.x) {
-            dst_k[dst_off + d] = __float2half(static_cast<float>(cpu_k[src_base + d]) * ks);
-            dst_v[dst_off + d] = __float2half(static_cast<float>(cpu_v[src_base + d]) * vs);
+        if ((D & 7) == 0 && blockDim.x >= 32) {
+            for (int32_t d8 = threadIdx.x; d8 < (D >> 3); d8 += blockDim.x) {
+                const uint2 uk = __ldg(reinterpret_cast<const uint2*>(cpu_k + src_base) + d8);
+                const uint2 uv = __ldg(reinterpret_cast<const uint2*>(cpu_v + src_base) + d8);
+                const int8_t* bk = reinterpret_cast<const int8_t*>(&uk);
+                const int8_t* bv = reinterpret_cast<const int8_t*>(&uv);
+                __half2 hk[4], hv[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    hk[j] = __floats2half2_rn(static_cast<float>(bk[2 * j]) * ks,
+                                              static_cast<float>(bk[2 * j + 1]) * ks);
+                    hv[j] = __floats2half2_rn(static_cast<float>(bv[2 * j]) * vs,
+                                              static_cast<float>(bv[2 * j + 1]) * vs);
+                }
+                *reinterpret_cast<uint4*>(dst_k + dst_off + (d8 << 3)) = *reinterpret_cast<const uint4*>(hk);
+                *reinterpret_cast<uint4*>(dst_v + dst_off + (d8 << 3)) = *reinterpret_cast<const uint4*>(hv);
+            }
+        } else {
+            for (int32_t d = threadIdx.x; d < D; d += blockDim.x) {
+                dst_k[dst_off + d] = __float2half(static_cast<float>(cpu_k[src_base + d]) * ks);
+                dst_v[dst_off + d] = __float2half(static_cast<float>(cpu_v[src_base + d]) * vs);
+            }
         }
     } else {
         const int32_t off = log_row - flushed_rows;
@@ -3310,7 +3329,7 @@ void BasinKvPool::materialize_range_f16(int32_t layer, int32_t row0, int32_t cou
                 st.hot_k, st.hot_v, reinterpret_cast<half*>(dst_k_f16), reinterpret_cast<half*>(dst_v_f16),
                 H, M, B, D, row0, count, flushed_rows, tail_slot);
         }
-        bck(cudaGetLastError(), "materialize_range_kernel");
+    bck(cudaGetLastError(), "materialize_range_kernel");
     } else {
         // Non-UVA fallback: upload needed blocks into staging & dequantize tile-by-tile
         const int32_t row_end = row0 + count;
