@@ -2272,6 +2272,10 @@ void usage() {
                  "                         which is then the margin left outside), keep it for the whole run and move\n"
                  "                         it between the expert cache and the attention caches as the context grows\n"
                  "                         and shrinks, in 2 MiB pieces; nothing is given back to the card (needs VMM)\n"
+                 "  --vram-pool-physical   opt-in, with --vram-pool: size the pool and runtime pressure guard from\n"
+                 "                         physical free VRAM (cudaMemGetInfo) rather than the Windows DXGI budget\n"
+                 "                         (also STRATA_VRAM_POOL_PHYSICAL=1); meant for dedicated GPUs that drive no\n"
+                 "                         display (default off)\n"
                  "  --layer-split S        the model's layers across the CUDA devices this process sees, in their\n"
                  "                         order: S is auto (by each card's free VRAM) or the first layer of each\n"
                  "                         later card, as 20 or 20,30 (default: the first card alone)\n"
@@ -2317,6 +2321,8 @@ void usage() {
                  "  --basinkv-cap N        BasinKV max cold blocks admitted per KV head per step, 1..64 (default 8)\n"
                  "  --basinkv-index M      BasinKV GPU block index: quest (INT8 shrunk-box, default) or sphere (INT4 WHT)\n"
                  "  --basinkv-kv-quant Q   BasinKV host KV storage format: int8 (default) or wht_int4\n"
+                 "  --basinkv-qsa          pick BasinKV's blocks with the model's own QSA indexer instead of the quest /\n"
+                 "                         sphere index (qwen4exp; keeps trunk indexers resident; eager decode, no CUDA graph)\n"
                  "  --basinkv-alpha F      BasinKV Quest shrunk-box radius weight in [0, 1] (default -1 = auto:\n"
                  "                         0.25 for head_dim >= 256, 1.0 below)\n"
                  "  --basinkv-beta F       BasinKV SphereIndex subspace radius weight >= 0 (default 0.10)\n"
@@ -2364,7 +2370,10 @@ void usage() {
                  "                         STRATA_POLY_STAGE_RING=1); no more VRAM, needs --stage-ahead\n"
                  "  --stage-next 0|1       with --stage-ring 1, a read of one or two batches widens the staging buffer\n"
                  "                         to two layers' experts, and the next layer's are copied while a layer is\n"
-                 "                         multiplied (default 0; also STRATA_POLY_STAGE_NEXT=1)\n"
+                 "                         multiplied; without it, a read's layer copies the next layer's experts\n"
+                 "                         behind its last batch, gathered meanwhile into pinned memory where there is\n"
+                 "                         no pinned copy of them (about 2x the staging buffer of RAM) (default 0;\n"
+                 "                         also STRATA_POLY_STAGE_NEXT=1)\n"
                  "  --stage-read-mib N     a prompt read of several batches grows the staging buffer to N MiB (at\n"
                  "                         most a layer's experts, two with --stage-next 1) with VRAM the expert cache\n"
                  "                         lends it until the answer starts (default 2048 with the 128 MiB --stage-mib\n"
@@ -2537,6 +2546,7 @@ int main(int argc, char** argv) {
         else if (a == "--threads") o.threads = std::atoi(val());
         else if (a == "--vram-reserve-mib") o.vram_reserve_mib = std::atoi(val());
         else if (a == "--vram-pool") o.vram_pool = true;
+        else if (a == "--vram-pool-physical") o.vram_pool_physical = true;
         else if (a == "--expert-profile") o.profile = val();
         else if (a == "--pinned-session") pinned = val();
         else if (a == "--pin-dir") pin_dir = val();
@@ -2556,6 +2566,7 @@ int main(int argc, char** argv) {
         else if (a == "--basinkv-cap") o.basinkv_cap = std::atoi(val());
         else if (a == "--basinkv-index") o.basinkv_index = val();
         else if (a == "--basinkv-kv-quant") o.basinkv_kv_quant = val();
+        else if (a == "--basinkv-qsa") o.basinkv_qsa = true;
         else if (a == "--basinkv-alpha") {
             const char* raw = val();
             char* end = nullptr;

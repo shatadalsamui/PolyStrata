@@ -353,7 +353,7 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
             gpu = dict(GPU_NV, arch="89")
             argv = ["setup.py", "--custom-gguf", str(folder), "--vision", "gpu", "--mtp", "off", "--yes", "--no-start"]
             # Exercise CLI detection and dispatch with no explicit family, size or GGUF directory.
-            with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "platform", "linux"), \
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(setup.sys, "platform", "linux"), \
                     mock.patch.dict(fam["sha256"], {projector.name: (4, "unused")}), \
                     mock.patch.multiple(setup, GPU_PICK=None, OLD_GPUS=False, move_over_old_layout=lambda: None,
                                         installed_configs=lambda: [], data_folder_for=lambda a: (t / "data", []),
@@ -796,6 +796,225 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
                 self.assertTrue(dm_val.endswith("qwen4-dflash2" + os.sep + "model.safetensors"))
                 self.assertTrue((root / "drafters" / "qwen4-dflash2" / "config.json").is_file())
                 self.assertTrue((root / "drafters" / "qwen4-dflash2" / "model.safetensors").is_file())
+
+
+class Qwen4Nvfp4KvTests(unittest.TestCase):
+    """Issue #577: --kv nvfp4 (and CLI alias fp4) for Qwen4 on NVIDIA CUDA SM80+."""
+
+    GPU_SM86 = {"index": 0, "name": "RTX 3060 Laptop", "vram_gb": 6.0, "arch": "86", "driver": "580.0", "count": 1}
+    GPU_SM75 = {"index": 0, "name": "RTX 2060 Super", "vram_gb": 8.0, "arch": "75", "driver": "580.0", "count": 1}
+
+    def _base_args(self, t: Path, **overrides) -> argparse.Namespace:
+        return InstallQwen4OnStrataPoly._base_args(self, t, **overrides)
+
+    def _run_install(self, t: Path, a: argparse.Namespace | None, *, gpu=None, hip: bool = False, verify=None):
+        return InstallQwen4OnStrataPoly._run_install(self, t, a, gpu=gpu, hip=hip, verify=verify)
+
+    def test_poly_kv_card_gates_nvfp4_and_fp4(self):
+        with mock.patch.object(setup.sys, "platform", "linux"):
+            for kv in ("nvfp4", "fp4"):
+                self.assertTrue(setup.poly_kv_card(kv, {"arch": 80}, hip=False))
+                self.assertTrue(setup.poly_kv_card(kv, self.GPU_SM86, hip=False))
+                self.assertTrue(setup.poly_kv_card(kv, {"arch": "120"}, hip=False))
+                self.assertFalse(setup.poly_kv_card(kv, self.GPU_SM75, hip=False))
+                self.assertFalse(setup.poly_kv_card(kv, {"arch": None}, hip=False))
+                self.assertFalse(setup.poly_kv_card(kv, {}, hip=False))
+                self.assertFalse(setup.poly_kv_card(kv, GPU_AMD, hip=True))
+                self.assertFalse(setup.poly_kv_card(kv, self.GPU_SM86, hip=True))
+        with mock.patch.object(setup.sys, "platform", "darwin"):
+            for kv in ("nvfp4", "fp4"):
+                self.assertFalse(setup.poly_kv_card(kv, self.GPU_SM86, hip=False))
+
+    def test_qwen4_accepts_nvfp4_and_fp4_on_sm86_and_roundtrips(self):
+        with mock.patch.object(setup.sys, "platform", "linux"):
+            for fam_name, model, cfg_name in (
+                ("qwen4", "UD-IQ2_XS", "strata-qwen4-ud-iq2_xs.json"),
+                ("qwen4-gsq", "IQ2_S", "strata-qwen4-gsq-iq2_s.json"),
+            ):
+                for cli_kv in ("nvfp4", "fp4"):
+                    with self.subTest(family=fam_name, kv=cli_kv), tempfile.TemporaryDirectory() as tmp:
+                        t = Path(tmp)
+                        a = self._base_args(t, family=fam_name, model=model, vision="no", kv=cli_kv)
+                        rc, out, _eng, _cmds, _dl = self._run_install(t, a, gpu=self.GPU_SM86, hip=False)
+                        self.assertEqual(rc, 0, out)
+                        self.assertNotIn("keeping fp16", out)
+                        cfg_path = t / cfg_name
+                        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                        self.assertIn("--kv", cfg["args"])
+                        self.assertEqual(cfg["args"][cfg["args"].index("--kv") + 1], "nvfp4")
+
+                        # Roundtrip through choices_from_config and rerun preservation via poly_saved_kv
+                        ch = setup.choices_from_config(cfg_path)
+                        self.assertEqual(ch["kv"], "nvfp4")
+                        a_rerun = self._base_args(t, family=fam_name, model=model, vision="no", kv=None)
+                        rc2, out2, _, _, _ = self._run_install(t, a_rerun, gpu=self.GPU_SM86, hip=False)
+                        self.assertEqual(rc2, 0, out2)
+                        cfg2 = json.loads(cfg_path.read_text(encoding="utf-8"))
+                        self.assertEqual(cfg2["args"][cfg2["args"].index("--kv") + 1], "nvfp4")
+
+                        # Explicit --kv fp16 resets back to default (omits --kv)
+                        a_fp16 = self._base_args(t, family=fam_name, model=model, vision="no", kv="fp16")
+                        rc3, out3, _, _, _ = self._run_install(t, a_fp16, gpu=self.GPU_SM86, hip=False)
+                        self.assertEqual(rc3, 0, out3)
+                        cfg3 = json.loads(cfg_path.read_text(encoding="utf-8"))
+                        self.assertNotIn("--kv", cfg3["args"])
+
+            # Hand-edited --kv fp4 in an existing config also normalizes to nvfp4 in choices_from_config
+            with tempfile.TemporaryDirectory() as tmp:
+                p = Path(tmp) / "strata-qwen4-ud-iq2_xs.json"
+                p.write_text(json.dumps({"args": ["--max-context", "32768", "--kv", "fp4"]}), encoding="utf-8")
+                self.assertEqual(setup.choices_from_config(p)["kv"], "nvfp4")
+
+    def test_qwen4_default_without_kv_stays_fp16(self):
+        with mock.patch.object(setup.sys, "platform", "linux"), tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            a = self._base_args(t, family="qwen4", model="UD-IQ2_XS", vision="no", kv=None)
+            rc, out, _, _, _ = self._run_install(t, a, gpu=self.GPU_SM86, hip=False)
+            self.assertEqual(rc, 0, out)
+            cfg = json.loads((t / "strata-qwen4-ud-iq2_xs.json").read_text(encoding="utf-8"))
+            self.assertNotIn("--kv", cfg["args"])
+
+    def test_qwen4_warns_and_keeps_fp16_on_sm75_hip_and_metal(self):
+        cases = [
+            ("sm75_nvfp4", "linux", self.GPU_SM75, False, "nvfp4"),
+            ("sm75_fp4", "linux", self.GPU_SM75, False, "fp4"),
+            ("hip_nvfp4", "linux", GPU_AMD, True, "nvfp4"),
+            ("metal_nvfp4", "darwin", self.GPU_SM86, False, "nvfp4"),
+        ]
+        for label, plat, gpu, hip, cli_kv in cases:
+            with self.subTest(label=label), mock.patch.object(setup.sys, "platform", plat), \
+                    tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                a = self._base_args(t, family="qwen4", model="UD-IQ2_XS", vision="no", kv=cli_kv)
+                rc, out, _, _, _ = self._run_install(t, a, gpu=gpu, hip=hip)
+                self.assertEqual(rc, 0, out)
+                self.assertIn(f"--kv {cli_kv} needs an NVIDIA CUDA card from Ampere (SM80) on", out)
+                self.assertIn("keeping fp16 attention caches", out)
+                cfg = json.loads((t / "strata-qwen4-ud-iq2_xs.json").read_text(encoding="utf-8"))
+                self.assertNotIn("--kv", cfg["args"])
+
+    def test_qwen4_multi_gpu_warns_when_any_card_is_below_sm80(self):
+        with mock.patch.object(setup.sys, "platform", "linux"), tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            c0 = dict(self.GPU_SM86, index=0, count=2)
+            c1 = dict(self.GPU_SM75, index=1, count=2)
+            a = self._base_args(t, family="qwen4", model="UD-IQ2_XS", vision="no", kv="nvfp4")
+            eng = t / setup.ENGINE_POLY_DIR
+            eng.mkdir(parents=True, exist_ok=True)
+            (eng / setup.POLY_EXE).write_text("strata-poly", encoding="utf-8")
+            (eng / "BUILD.json").write_text(json.dumps({"source": "release", "backend": "cuda", "archs": [75, 86]}),
+                                            encoding="utf-8")
+
+            def fake_download(url, dst, what=None):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(b"stub")
+                setup.mark(dst)
+
+            def fake_run(cmd, **kw):
+                if any("strata_tokenizer.py" in str(c) for c in cmd):
+                    out_dir = Path(cmd[cmd.index("--out") + 1])
+                    (out_dir / "tokenizer").mkdir(parents=True, exist_ok=True)
+                    (out_dir / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
+
+            with mock.patch.multiple(
+                setup, ROOT=t, home=lambda: t, free_gb=lambda p: 500.0, pip_install=lambda *a, **k: None,
+                get_llama_cpp=lambda: None, get_poly_prebuilt=lambda g: True, build_engine_poly=lambda *a, **k: eng,
+                engine_lib_dirs=lambda e: [], download=fake_download, check_shards=lambda s: None,
+                verify_sha256=lambda *a, **k: None, run=fake_run, gpus=lambda: [c0, c1],
+                write_run_script=lambda tag, cfg, port, *_: t / f"run-{tag}.bat",
+            ):
+                rc, out = quiet(setup.install_qwen4, a, "qwen4", c0, False, 13, [0, 1], 64.0, t / "data", [], 8080, None)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("Ampere (SM80)", out)
+            cfg = json.loads((t / "strata-qwen4-ud-iq2_xs.json").read_text(encoding="utf-8"))
+            self.assertNotIn("--kv", cfg["args"])
+
+    def test_cli_main_accepts_kv_nvfp4_and_fp4_for_qwen4_custom_gguf(self):
+        for cli_kv in ("nvfp4", "fp4"):
+            with self.subTest(kv=cli_kv), tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                folder = t / "UD-IQ2_XS"
+                folder.mkdir()
+                model = folder / "Qwen4-35B-A3B-UD-IQ2_XS.gguf"
+                _write_synthetic_gguf(model, embd=2048, blocks=41, nextn=1, experts=256, pre="qwen4")
+                gpu = dict(self.GPU_SM86)
+                argv = ["setup.py", "--custom-gguf", str(folder), "--kv", cli_kv,
+                        "--vision", "no", "--mtp", "off", "--yes", "--no-start"]
+                with mock.patch.object(sys, "argv", argv), mock.patch.object(setup.sys, "platform", "linux"), \
+                        mock.patch.multiple(setup, GPU_PICK=None, OLD_GPUS=False, move_over_old_layout=lambda: None,
+                                            installed_configs=lambda: [], data_folder_for=lambda a: (t / "data", []),
+                                            gpus=lambda: [gpu], amd_gpus=lambda: [], gpu_info=lambda i: gpu,
+                                            cpu_info=lambda: ("Test CPU", True, False), ram_gb=lambda: 32.0,
+                                            page_file_gb=lambda: None, pcie_link=lambda i: None):
+                    rc, out, _, _, _ = self._run_install(t, None, gpu=gpu, hip=False)
+                self.assertEqual(rc, 0, out)
+                cfg = json.loads((t / "strata-qwen4-qwen4-35b-a3b-ud-iq2_xs.json").read_text(encoding="utf-8"))
+                self.assertIn("--kv", cfg["args"])
+                self.assertEqual(cfg["args"][cfg["args"].index("--kv") + 1], "nvfp4")
+
+    def test_non_qwen4_families_warn_or_reject_nvfp4(self):
+        # Non-Qwen4 strata-poly family (e.g. qwen36): POLY_KV does not include nvfp4/fp4 -> warns and drops
+        for cli_kv in ("nvfp4", "fp4"):
+            self.assertNotIn("qwen36", setup.POLY_KV.get(cli_kv, ()))
+            self.assertNotIn("inkling", setup.POLY_KV.get(cli_kv, ()))
+            self.assertNotIn(cli_kv, setup.STRATA_KV)
+
+        # End-to-end Flash-Next family rejects --kv nvfp4 cleanly with SystemExit
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            gpu = dict(self.GPU_SM86, vram_gb=24.0)
+            argv = ["setup.py", "--family", "qwen", "--model", "IQ3_XXS", "--kv", "nvfp4", "--yes", "--no-start"]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(setup.sys, "platform", "linux"), \
+                    mock.patch.multiple(setup, ROOT=t, GPU_PICK=None, OLD_GPUS=False,
+                                        move_over_old_layout=lambda: None, installed_configs=lambda: [],
+                                        data_folder_for=lambda a: (t / "data", []),
+                                        gpus=lambda: [gpu], amd_gpus=lambda: [], gpu_info=lambda i: gpu,
+                                        cpu_info=lambda: ("Test CPU", True, False), ram_gb=lambda: 64.0,
+                                        page_file_gb=lambda: None, pcie_link=lambda i: None):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as cm:
+                    setup.main()
+            self.assertNotEqual(cm.exception.code, 0)
+            self.assertIn("has no --kv nvfp4", out.getvalue())
+
+        # Non-Qwen4 strata-poly family (qwen36) via poly_setup warns --kv is not used and omits --kv
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            gpu = dict(GPU_NV)
+            eng = t / setup.ENGINE_POLY_DIR
+            eng.mkdir(parents=True, exist_ok=True)
+            (eng / setup.POLY_EXE).write_text("strata-poly", encoding="utf-8")
+            (eng / "BUILD.json").write_text(json.dumps({"source": "release", "backend": "cuda", "archs": [89]}),
+                                            encoding="utf-8")
+            q36_model = next(iter(setup.family_models("qwen36")))
+            a = self._base_args(t, family="qwen36", model=q36_model, vision="no", kv="nvfp4",
+                                kv_streaming="auto", draft_vocab=None, calibrate=False,
+                                experimental_speed_projection="off")
+
+            def fake_download(url, dst, what=None):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(b"stub")
+                setup.mark(dst)
+
+            def fake_run(cmd, **kw):
+                if any("strata_tokenizer.py" in str(c) for c in cmd):
+                    out_dir = Path(cmd[cmd.index("--out") + 1])
+                    (out_dir / "tokenizer").mkdir(parents=True, exist_ok=True)
+                    (out_dir / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
+
+            with mock.patch.object(setup.sys, "platform", "linux"), mock.patch.multiple(
+                setup, ROOT=t, home=lambda: t, free_gb=lambda p: 500.0, pip_install=lambda *a, **k: None,
+                get_llama_cpp=lambda: None, get_poly_prebuilt=lambda g: True, build_engine_poly=lambda *a, **k: eng,
+                engine_lib_dirs=lambda e: [], download=fake_download, check_shards=lambda s: None,
+                verify_sha256=lambda *a, **k: None, run=fake_run,
+                write_run_script=lambda tag, cfg, port, *_: t / f"run-{tag}.bat",
+            ):
+                rc, out = quiet(setup.poly_setup, a, "qwen36", gpu, False, 13, [], 64.0, t / "data", [], 8080, None)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("not used with Qwen3.6-35B-A3B", out)
+            self.assertIn("--kv", out)
+            cfg = json.loads((t / f"strata-qwen36-{q36_model.lower()}.json").read_text(encoding="utf-8"))
+            self.assertNotIn("--kv", cfg["args"])
 
 
 if __name__ == "__main__":

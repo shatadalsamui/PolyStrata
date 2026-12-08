@@ -248,6 +248,13 @@ private:
     };
 
     bool basinkv_on() const { return opt_.basinkv; }
+    /// --basinkv-qsa: BasinKV selects trunk blocks with the model's own QSA indexer instead of Quest/Sphere.
+    bool basinkv_qsa_on() const { return opt_.basinkv && opt_.basinkv_qsa; }
+    /// True when layer `il` uses Qwen4's own QSA indexer under BasinKV (excludes the MTP draft block `blk.40`).
+    bool layer_uses_basinkv_qsa(int il) const {
+        return basinkv_qsa_on() && il >= 0 && il < n_layer_ && il < (int) blocks_.size() &&
+               blocks_[(size_t) il].idx_block > 0;
+    }
     bool nvfp4_kv() const { return opt_.kv_format == KvFmt::kNvfp4; }
     size_t nvfp4_row_bytes() const { return kv_nvfp4_bytes_per_row(n_kv_, head_dim_); }
     int kv_ring() const { return opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context ? opt_.kv_resident : 0; }
@@ -315,6 +322,7 @@ private:
                          const float* idx_q = nullptr, const float* idx_pool = nullptr);
     void attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n);
     void attn_basinkv_exact(CacheSlot& S, int64_t pos, int n, const float* q, float* out);
+    void basin_qsa_select(Block& B, CacheSlot& S, int64_t pos, int n, int cap = -1);
     void attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                     bool whole, float* out, float* ml_out, bool fd);
     void start_kv_stage_dma(const CacheSlot& S, int buf, int64_t row0, int m, bool wait_store = false);
@@ -472,6 +480,10 @@ private:
     uint16_t* basin_stage_v_ = nullptr;
     int basin_stage_rows_ = 0;
     bool in_keep_replay_ = false;
+    // --basinkv-qsa: block selection from the model's own QSA indexer (trunk layers only; per-layer reduced score
+    // planes live inside BasinKvPool so background selection across layers never aliases)
+    float* basin_qsa_buf_ = nullptr;   ///< [max_context / min_idx_block] one QSA score per index block, device (st_ only)
+    int basin_bscore_blocks_ = 0;
 
     // Optional external DFlash2 speculative block drafter (--draft-model / --dflash2)
     std::unique_ptr<DFlash2Drafter> df2_;

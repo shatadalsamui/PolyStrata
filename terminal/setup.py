@@ -8871,7 +8871,7 @@ def choices_from_config(cfg_path: Path) -> dict:
         kv = a[a.index("--kv") + 1] if "--kv" in a and a.index("--kv") + 1 < len(a) else None
         vis = cfg.get("vision")
         return {"family": own, "model": size, "context": int(ctx) if ctx and ctx.isdigit() else None,
-                "kv": kv if own in QWEN4_FAMILIES and kv in ("fp16", "q8_0", "q4_0") else None,
+                "kv": ("nvfp4" if kv == "fp4" else kv) if own in QWEN4_FAMILIES and kv in ("fp16", "q8_0", "q4_0", "nvfp4", "fp4") else None,
                 "vision": ("yes" if "--vision" in a else "none") if d.get("hy4") else (("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none"),
                 "esp": "off", "host": cfg.get("host"), "api_key": cfg.get("api_key"),
                 "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": cfg.get("layer_split"),
@@ -10510,14 +10510,18 @@ def poly_verdict(d, ram, vram_gb, hip, windows=False) -> str:
 POLY_KV = {"q8_0": ("qwen36", "ornith", "ornith122", "tiel", "minicpmv", "kolibri", "flint", "lfm25", "inkling"),
            "fp8": ("inkling",), "int8": ("gemma4",), "int8k": ("gemma4",)}
 FP8_KV_MIN_ARCH = 80   # --kv fp8 needs an NVIDIA card from Ampere on (docs/models/inkling.md); it is not on AMD
+NVFP4_KV_MIN_ARCH = 80  # --kv nvfp4 (alias fp4) needs an NVIDIA CUDA card from Ampere (SM80) on; Qwen4 only
 
 
 def poly_kv_card(kv, gpu, hip) -> bool:
-    """Whether this card can hold the attention caches as `kv`: all but fp8 can anywhere strata-poly runs them."""
-    if kv != "fp8":
+    """Whether this card can hold the attention caches as `kv`: fp8 and nvfp4/fp4 need NVIDIA CUDA SM80+ (not HIP or Metal)."""
+    if kv not in ("fp8", "nvfp4", "fp4"):
         return True
+    if hip or sys.platform == "darwin":
+        return False
+    min_arch = FP8_KV_MIN_ARCH if kv == "fp8" else NVFP4_KV_MIN_ARCH
     try:
-        return not hip and int(gpu["arch"]) >= FP8_KV_MIN_ARCH
+        return int(gpu["arch"]) >= min_arch
     except (KeyError, TypeError, ValueError):
         return False
 STRATA_KV = ("int8", "q4_0", "k8v4")
@@ -13086,7 +13090,14 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
     cfg_path = ROOT / f"strata-{tag.lower()}.json"
     earlier = adopted if adopted is not None and adopted.name == cfg_path.name else None
     kv = a.kv or poly_saved_kv([cfg_path, earlier])
-    if kv and kv not in ("fp16", "q8_0", "q4_0"):
+    if kv in ("nvfp4", "fp4"):
+        kv_cards = [cards[i] for i in multi] if multi else [gpu]
+        if not all(poly_kv_card(kv, c, hip) for c in kv_cards):
+            warn(f"--kv {kv} needs an NVIDIA CUDA card from Ampere (SM80) on; keeping fp16 attention caches")
+            kv = None
+        else:
+            kv = "nvfp4"
+    elif kv and kv not in ("fp16", "q8_0", "q4_0"):
         warn(f"--kv {kv} is not used with {title} on strata-poly: keeping fp16 attention caches")
         kv = None
     elif kv == "fp16":
@@ -13897,11 +13908,12 @@ def main() -> int:
     ap.add_argument("--rope-scale", type=float,
                     help="the extension factor, finite and >= 1 (default: the final context over the trained "
                          "262144, at least 1 - 1.5 for 384K, 2 for 512K, 1 inside the trained range)")
-    ap.add_argument("--kv", choices=["int8", "q4_0", "k8v4", "fp16", "q8_0", "int8k", "fp8"],
+    ap.add_argument("--kv", choices=["int8", "q4_0", "k8v4", "fp16", "q8_0", "int8k", "fp8", "nvfp4", "fp4"],
                     help="KV cache precision above 8K context: int8 (default), q4_0 (half the memory, a little less "
                          "precise) k8v4 (hybrid: INT8 K + 4-bit V, 816 B/cell) or fp16 (16-bit, twice the memory of int8). "
                          "For a model of strata-poly (docs/Q8_KV.md): q8_0 (half the KV cache's VRAM: Qwen3.6, Ornith, "
-                         "Tiel Coder, MiniCPM-V, Kolibri, Flint, LFM2.5, Inkling 2 Mini), fp8 (Inkling 2 Mini on an NVIDIA card from "
+                         "Tiel Coder, MiniCPM-V, Kolibri, Flint, LFM2.5, Inkling 2 Mini, Qwen4), q4_0 (Qwen4), nvfp4 "
+                         "(alias fp4; Qwen4 on an NVIDIA card from Ampere on), fp8 (Inkling 2 Mini on an NVIDIA card from "
                          "Ampere on), int8 or int8k (Gemma 4), fp16 (the default)")
     ap.add_argument("--vision", choices=["yes", "no", "none", "gpu", "cpu"],
                     help="let the model read images (on by default where the model can; yes = the best reader for this card: the CPU "
