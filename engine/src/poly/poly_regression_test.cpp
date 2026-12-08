@@ -2416,6 +2416,219 @@ int main() {
             std::vector<float> l_dec(e->logits(), e->logits() + e->n_vocab());
             expect(l_dec == base_logits, "#538: mirror/env --stage-next 1 read+decode matches default OFF bit-exact");
         }
+
+        // 13. Qwen4 opt-in multi-row GPU doorbell + early ring + pool_ wait + defer_rank parity
+        {
+            ScopedEnv gpu_half("STRATA_GPU_EXPERTS", "20");   // 20/48 experts in VRAM, 28/48 on CPU
+            auto make_bell_opts = [&](int ram_mib, int defer_rank, bool graphs) {
+                Options o;
+                o.model = q4_sn_path.string();
+                o.max_context = 512;
+                o.prompt_batch = 32;
+                o.window = 8;
+                o.graphs = graphs;
+                o.kv_grow = false;
+                o.draft = false;
+                o.gpu_experts = true;
+                o.ram_experts_mib = ram_mib;
+                o.defer_rank = defer_rank;
+                return o;
+            };
+            auto max_abs_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
+                if (a.size() != b.size()) return 1e9f;
+                float mx = 0.f;
+                for (size_t i = 0; i < a.size(); ++i) mx = std::max(mx, std::fabs(a[i] - b[i]));
+                return mx;
+            };
+            auto argmax = [](const std::vector<float>& v) {
+                return (int) (std::max_element(v.begin(), v.end()) - v.begin());
+            };
+            const int32_t seq_toks[12] = {3, 7, 11, 15, 2, 9, 14, 21, 4, 8, 12, 19};
+
+            auto run_suite = [&](Engine& e, std::vector<float>& l1, std::vector<float>& l2, std::vector<float>& l8) {
+                e.reset();
+                // Single-token decode x3 (warms whole graph + replays)
+                for (int i = 0; i < 3; ++i) e.eval(&seq_toks[i], 1, true);
+                l1.assign(e.logits(), e.logits() + e.n_vocab());
+                // Multi-row window n=2 (MTP size) x2
+                e.window(seq_toks + 3, 2);
+                l2.assign(e.logits_of(1), e.logits_of(1) + e.n_vocab());
+                e.keep(2);
+                // Multi-row window n=8 (DFlash2 verify size) x2
+                e.window(seq_toks + 4, 8);
+                l8.assign(e.logits_of(7), e.logits_of(7) + e.n_vocab());
+                e.keep(4);
+                e.window(seq_toks + 4, 8);
+                std::vector<float> l8b(e.logits_of(7), e.logits_of(7) + e.n_vocab());
+                l8.insert(l8.end(), l8b.begin(), l8b.end());
+            };
+
+            std::vector<float> ref1, ref2, ref8;
+            {
+                ScopedEnv e1("STRATA_QWEN4_BELL", "0");
+                ScopedEnv e2("STRATA_POLY_BELL_MULTI", "0");
+                auto e = Engine::open(make_bell_opts(-1, -1, true));
+                run_suite(*e, ref1, ref2, ref8);
+                expect(finite_nonzero(ref1) && finite_nonzero(ref2) && finite_nonzero(ref8),
+                       "P2-B bell: baseline Qwen4 partial-spill logits are finite non-zero");
+            }
+            // 13a. STRATA_QWEN4_BELL=1 + STRATA_POLY_BELL_MULTI=1 (whole CUDA graph + early ring)
+            {
+                ScopedEnv e1("STRATA_QWEN4_BELL", "1");
+                ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
+                auto e = Engine::open(make_bell_opts(-1, -1, true));
+                std::vector<float> b1, b2, b8;
+                run_suite(*e, b1, b2, b8);
+                const float d1 = max_abs_diff(ref1, b1);
+                const float d2 = max_abs_diff(ref2, b2);
+                const float d8 = max_abs_diff(ref8, b8);
+                expect(d1 < 1e-4f && argmax(ref1) == argmax(b1),
+                       "P2-B bell: Qwen4 n=1 early-ring doorbell matches baseline");
+                expect(d2 < 1e-4f && argmax(ref2) == argmax(b2),
+                       "P2-B bell: Qwen4 n=2 multi-row doorbell matches baseline");
+                expect(d8 < 1e-4f,
+                       "P2-B bell: Qwen4 n=8 multi-row doorbell matches baseline across graph replay");
+            }
+            // 13b. STRATA_QWEN4_BELL=1 + STRATA_POLY_BELL_MULTI=1 + --ram-experts-mib 1 (pool_ wait) exact parity
+            {
+                ScopedEnv e1("STRATA_QWEN4_BELL", "1");
+                ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
+                auto e = Engine::open(make_bell_opts(1, -1, true));
+                std::vector<float> p1, p2, p8;
+                run_suite(*e, p1, p2, p8);
+                expect(max_abs_diff(ref1, p1) < 1e-4f && max_abs_diff(ref2, p2) < 1e-4f &&
+                           max_abs_diff(ref8, p8) < 1e-4f,
+                       "P2-B bell: Qwen4 doorbell + pool_ (--ram-experts-mib 1) matches baseline");
+            }
+            // 13c. STRATA_QWEN4_BELL=1 + STRATA_POLY_BELL_MULTI=1 + --ram-experts-mib 1 + --defer-rank 1 vs non-bell defer
+            {
+                std::vector<float> dref1, dref2, dref8;
+                {
+                    ScopedEnv e1("STRATA_QWEN4_BELL", "0");
+                    ScopedEnv e2("STRATA_POLY_BELL_MULTI", "0");
+                    auto e = Engine::open(make_bell_opts(-1, 1, true));
+                    run_suite(*e, dref1, dref2, dref8);
+                }
+                ScopedEnv e1("STRATA_QWEN4_BELL", "1");
+                ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
+                auto e = Engine::open(make_bell_opts(1, 1, true));
+                std::vector<float> dp1, dp2, dp8;
+                run_suite(*e, dp1, dp2, dp8);
+                expect(max_abs_diff(dref1, dp1) < 1e-4f && max_abs_diff(dref2, dp2) < 1e-4f &&
+                           max_abs_diff(dref8, dp8) < 1e-4f,
+                       "P2-B bell: Qwen4 doorbell + pool_ + --defer-rank 1 matches non-bell defer baseline");
+            }
+            // 13d. STRATA_POLY_TRIM_STACK=1 + STRATA_POLY_PASS_GRAPHS=2 + STRATA_POLY_ASYNC_RETURN=1
+            {
+                ScopedEnv e1("STRATA_QWEN4_BELL", "1");
+                ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
+                ScopedEnv e3("STRATA_POLY_TRIM_STACK", "1");
+                ScopedEnv e4("STRATA_POLY_PASS_GRAPHS", "2");
+                ScopedEnv e5("STRATA_POLY_ASYNC_RETURN", "1");
+                auto e = Engine::open(make_bell_opts(-1, -1, true));
+                std::vector<float> t1, t2, t8;
+                run_suite(*e, t1, t2, t8);
+                expect(max_abs_diff(ref1, t1) < 1e-4f && max_abs_diff(ref2, t2) < 1e-4f &&
+                           max_abs_diff(ref8, t8) < 1e-4f,
+                       "P2-B vram/lru/async: Qwen4 TRIM_STACK + PASS_GRAPHS=2 + ASYNC_RETURN matches baseline");
+            }
+        }
+    }
+
+    // 13. #340: Turing opt-in --prompt-int8 / --no-prompt-int8 unlocked for Gemma 4 and Qwen4 (default OFF),
+    //     while --attn-requant / --loop-bf16 stay Inkling 2 only and unsupported archs still reject --prompt-int8.
+    {
+        const fs::path q4_p = tmp.path / "qwen4.gguf";
+        // 13a. Gemma 4 accepts --prompt-int8 (1) and --no-prompt-int8 (0) and matches default (-1) on synthetic prefill+decode
+        {
+            const auto run_g4 = [&](int pi8) {
+                Options o;
+                o.model = gemma_path.string();
+                o.max_context = 64;
+                o.prompt_batch = 16;
+                o.prompt_int8 = pi8;
+                o.draft = false;
+                o.threads = 2;
+                o.vram_reserve_mib = 0;
+                auto e = Engine::open(o);
+                const int32_t toks[4] = {1, 2, 3, 4};
+                e->eval(toks, 4, true);
+                return std::vector<float>(e->logits(), e->logits() + e->n_vocab());
+            };
+            const std::vector<float> base = run_g4(-1);
+            const std::vector<float> on = run_g4(1);
+            const std::vector<float> off = run_g4(0);
+            bool finite = !base.empty() && on.size() == base.size() && off.size() == base.size();
+            float max_diff = 0.0f;
+            for (size_t i = 0; finite && i < base.size(); ++i) {
+                finite = std::isfinite(base[i]) && std::isfinite(on[i]) && std::isfinite(off[i]);
+                max_diff = std::max(max_diff, std::fabs(base[i] - on[i]));
+                max_diff = std::max(max_diff, std::fabs(base[i] - off[i]));
+            }
+            expect(finite && max_diff < 1e-3f, "#340: Gemma 4 accepts --prompt-int8 / --no-prompt-int8 with parity vs default");
+        }
+        // 13b. Qwen4 accepts --prompt-int8 (1) and --no-prompt-int8 (0) and matches default (-1)
+        {
+            const auto run_q4 = [&](int pi8) {
+                Options o;
+                o.model = q4_p.string();
+                o.max_context = 64;
+                o.prompt_batch = 16;
+                o.prompt_int8 = pi8;
+                o.draft = false;
+                o.threads = 2;
+                o.vram_reserve_mib = 0;
+                auto e = Engine::open(o);
+                const int32_t toks[4] = {1, 2, 3, 4};
+                e->eval(toks, 4, true);
+                return std::vector<float>(e->logits(), e->logits() + e->n_vocab());
+            };
+            const std::vector<float> base = run_q4(-1);
+            const std::vector<float> on = run_q4(1);
+            const std::vector<float> off = run_q4(0);
+            bool finite = !base.empty() && on.size() == base.size() && off.size() == base.size();
+            float max_diff = 0.0f;
+            for (size_t i = 0; finite && i < base.size(); ++i) {
+                finite = std::isfinite(base[i]) && std::isfinite(on[i]) && std::isfinite(off[i]);
+                max_diff = std::max(max_diff, std::fabs(base[i] - on[i]));
+                max_diff = std::max(max_diff, std::fabs(base[i] - off[i]));
+            }
+            expect(finite && max_diff < 1e-3f, "#340: Qwen4 accepts --prompt-int8 / --no-prompt-int8 with parity vs default");
+        }
+        // 13c. --attn-requant and --loop-bf16 stay Inkling 2 only on Gemma 4 and Qwen4
+        for (const auto& [label, path] : std::vector<std::pair<const char*, fs::path>>{
+                 {"Gemma 4", gemma_path}, {"Qwen4", q4_p}}) {
+            Options o;
+            o.model = path.string();
+            o.max_context = 64;
+            o.loop_bf16 = true;
+            bool rejected = false;
+            try {
+                (void) Engine::open(o);
+            } catch (const std::exception& e) {
+                rejected = std::string(e.what()).find("--loop-bf16") != std::string::npos;
+            }
+            expect(rejected, (std::string("#340: ") + label + " still rejects --loop-bf16").c_str());
+        }
+        // 13d. Unsupported arch (qwen35moe) still rejects --prompt-int8
+        {
+            const fs::path q35_stub = tmp.path / "qwen35-stub.gguf";
+            GgufBuilder gb;
+            gb.add_str("general.architecture", "qwen35moe");
+            gb.write(q35_stub);
+            Options o;
+            o.model = q35_stub.string();
+            o.max_context = 64;
+            o.prompt_int8 = 1;
+            bool rejected = false;
+            try {
+                (void) Engine::open(o);
+            } catch (const std::exception& e) {
+                rejected = std::string(e.what()).find("--prompt-int8") != std::string::npos &&
+                           std::string(e.what()).find("qwen35moe") != std::string::npos;
+            }
+            expect(rejected, "#340: unsupported architecture (qwen35moe) still rejects --prompt-int8");
+        }
     }
 
     std::printf("%d checks, %d failed\n", checks, failed);

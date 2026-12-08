@@ -13009,6 +13009,22 @@ def qwen4_mtp_sidecar(shards: list[Path]) -> tuple[bool, Path | None]:
     return False, None
 
 
+def qwen4_wddm_reserve_floor_mib(vram_gb: float) -> int | None:
+    """Windows WDDM display-memory safety floor (MiB) matching engine/include/strata/core/low_vram_rules.hpp
+    (#8413): 1280 MiB on >=15 GiB cards, 960 on >=9.5 GiB, 640 on >=5.5 GiB (e.g. 8 GB RTX 5060 Laptop)."""
+    try:
+        gib = float(vram_gb or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if gib >= 15.0:
+        return 1280
+    if gib >= 9.5:
+        return 960
+    if gib >= 5.5:
+        return 640
+    return None
+
+
 def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, adopted):
     """Steps 2-7 for Qwen4-35B-A3B (--family qwen4) and ISTA-DASLab's GSQ-RCO builds (--family qwen4-gsq) on
     strata-poly: uses the standard strata-poly engine (prebuilt release archive or local --build), pinned 2-shard
@@ -13277,6 +13293,17 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
         args += ["--kv", kv]
     if a.vram_reserve_mib is not None:
         args += ["--vram-reserve-mib", str(a.vram_reserve_mib)]
+    elif sys.platform.startswith("win") and not (
+        any(is_uma_igpu(cards[i]) for i in multi) if multi else is_uma_igpu(gpu)
+    ):
+        card_vram = (
+            min((float(cards[i].get("vram_gb") or 0.0) for i in multi), default=float(gpu.get("vram_gb") or 0.0))
+            if multi else float(gpu.get("vram_gb") or 0.0)
+        )
+        floor = qwen4_wddm_reserve_floor_mib(card_vram)
+        if floor is not None:
+            args += ["--vram-reserve-mib", str(floor)]
+            ok(f"Windows display memory reserve: {floor} MiB (--vram-reserve-mib; keeps WDDM from paging GPU memory to RAM)")
     cores = cpu_cores()
     threads = hybrid_pool_workers(cores)
     if threads is not None:
