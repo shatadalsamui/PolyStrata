@@ -2061,6 +2061,7 @@ __global__ void rebuild_page_table_uva_kernel(
         }
         __syncthreads();
 
+        // Thread 0 performs exact sequential sparse preservation + most-recent eligible backfill (<= 2048 slots)
         if (tid == 0) {
             if (preserve_sparse && old_seq_len > W * B) {
                 for (int32_t s = sink; s < lstart; ++s) {
@@ -2272,6 +2273,8 @@ struct BasinKvPool::Impl {
     int32_t* stage_s_dev  = nullptr;
     int32_t  stage_cap_blks = 0;
 
+    // Lazy reusable scratch buffer for export_rows_f16 / import_rows_f16 / pad_zeros_to
+    // (eliminates per-layer WDDM cudaMalloc/cudaFree synchronizations during conv-cache park/restore).
     void*    io_scratch_dev   = nullptr;
     size_t   io_scratch_bytes = 0;
 
@@ -2689,6 +2692,8 @@ struct BasinKvPool::Impl {
         const int32_t last_blk   = (new_seq_len > 0) ? ((new_seq_len - 1) / B) : -1;
         const int32_t target_tail_slot = (new_seq_len <= W * B) ? last_blk : tslot;
 
+        // Fast zero-sync GPU path when UVA is active: zero cudaStreamSynchronize, zero D2H/H2D copies,
+        // zero host allocations, and differential reseed skipping unchanged resident [0, lstart) slots.
         if (use_uva && st.old_g2c_tmp != nullptr && st.reseed_dirty != nullptr) {
             if (open_valid > 0 && preserve_open_tail_from_slot >= 0 && target_tail_slot >= 0 &&
                 preserve_open_tail_from_slot != target_tail_slot) {
@@ -2754,6 +2759,7 @@ struct BasinKvPool::Impl {
 
             st.seq_len = new_seq_len;
             st.flushed_blks = full_blks;
+            st.host_valid_rows = std::max(full_blks * B, std::min(st.host_valid_rows, new_seq_len));
             const long long eff = new_seq_len > 0
                 ? ((new_seq_len - 1 < W * B) ? static_cast<long long>(new_seq_len - 1)
                                              : static_cast<long long>((W - 1) * B + ((new_seq_len - 1) % B)))
@@ -4069,21 +4075,13 @@ void BasinKvPool::pad_zeros_to(int32_t layer, int32_t target_seq_len, void* main
     const int32_t row_elems = impl_->cfg.n_head_kv * impl_->cfg.head_dim;
     const int32_t chunk_cap = std::min<int32_t>(need, 2048);
     const size_t bytes = static_cast<size_t>(chunk_cap) * static_cast<size_t>(row_elems) * sizeof(float);
-    float* z = nullptr;
-    bck(cudaMalloc(&z, bytes), "pad_zeros_to z");
-    try {
-        bck(cudaMemsetAsync(z, 0, bytes, ms), "pad_zeros_to memset");
-        for (int32_t pos = cur; pos < target_seq_len;) {
-            const int32_t m = std::min<int32_t>(target_seq_len - pos, chunk_cap);
-            append_prefill_chunk_f32(layer, z, z, pos, m, main_stream);
-            pos += m;
-        }
-        bck(cudaStreamSynchronize(ms), "pad_zeros_to sync");
-    } catch (...) {
-        cudaFree(z);
-        throw;
+    float* z = static_cast<float*>(impl_->ensure_io_scratch(bytes));
+    bck(cudaMemsetAsync(z, 0, bytes, ms), "pad_zeros_to memset");
+    for (int32_t pos = cur; pos < target_seq_len;) {
+        const int32_t m = std::min<int32_t>(target_seq_len - pos, chunk_cap);
+        append_prefill_chunk_f32(layer, z, z, pos, m, main_stream);
+        pos += m;
     }
-    cudaFree(z);
 }
 
 void BasinKvPool::copy_from(const BasinKvPool& src, void* main_stream) {

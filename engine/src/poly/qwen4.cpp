@@ -2186,14 +2186,16 @@ void Qwen4::ple(Block& B, int n) {
                      ple_gated_, ple_conv_in_, n_embd_, hc_, n, rms_eps_, st_);
     if (rows_of_) {
         SeqStates ss;
+        ss.snap_fmt = (int) snap_dtype_;
+        ss.snap_ovf = d_snap_ovf_;
         for (int i = 0, m; i < n && ss.n < SeqStates::kMax; i += m) {
             const int s = rows_of_[i].seq;
             m = i + 1 < n && rows_of_[i + 1].seq == s ? 2 : 1;
-            float* snap = rows_of_[i].snap;
+            void* snap = rows_of_[i].snap;
             ss.first[ss.n] = i;
             ss.rows[ss.n] = m;
             ss.state[ss.n] = seq_state(s, B.ple_hist);
-            ss.snap[ss.n++] = snap ? snap + (B.ple_hist - state_) : nullptr;
+            ss.snap[ss.n++] = snap ? snap_ptr(snap, (size_t) (B.ple_hist - state_)) : nullptr;
         }
         if (n <= SeqStates::kMax) {
             q4_ple_conv_res_seqs(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), ss, r_, hc_dim_, ple_conv_k_, ple_dil_, st_);
@@ -2201,16 +2203,18 @@ void Qwen4::ple(Block& B, int n) {
             for (int i = 0, m; i < n; i += m) {
                 const int s = rows_of_[i].seq;
                 m = i + 1 < n && rows_of_[i + 1].seq == s ? 2 : 1;
-                float* snap = rows_of_[i].snap;
+                void* snap = rows_of_[i].snap;
                 const size_t off = (size_t) i * (size_t) hc_dim_;
                 q4_ple_conv_res(ple_conv_in_ + off, ple_gated_ + off, fp(B.ple_conv1d),
                                 seq_state(s, B.ple_hist), r_ + off, hc_dim_, ple_conv_k_, ple_dil_, m, st_,
-                                snap ? snap + (B.ple_hist - state_) : nullptr, rec_n_, snap ? 1u : 0u);
+                                snap ? snap_ptr(snap, (size_t) (B.ple_hist - state_)) : nullptr, snap_stride_,
+                                snap ? 1u : 0u, (int) snap_dtype_, d_snap_ovf_);
             }
         }
     } else {
         q4_ple_conv_res(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, r_, hc_dim_, ple_conv_k_, ple_dil_,
-                        n, st_, snap_bits_ ? snap_at_ + (B.ple_hist - state_) : nullptr, rec_n_, snap_bits_);
+                        n, st_, snap_bits_ ? snap_ptr(snap_at_, (size_t) (B.ple_hist - state_)) : nullptr, snap_stride_,
+                        snap_bits_, (int) snap_dtype_, d_snap_ovf_);
     }
 }
 
@@ -2332,18 +2336,20 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
 #if !defined(STRATA_GPU_METAL)
         if (rows_of_) {
             SeqStates conv, delta;
+            conv.snap_fmt = delta.snap_fmt = (int) snap_dtype_;
+            conv.snap_ovf = delta.snap_ovf = d_snap_ovf_;
             for (int i = 0, m; i < n && conv.n < SeqStates::kMax; i += m) {
                 const int s = rows_of_[i].seq;
                 m = i + 1 < n && rows_of_[i + 1].seq == s ? 2 : 1;
-                float* snap = rows_of_[i].snap;
+                void* snap = rows_of_[i].snap;
                 for (SeqStates* q : {&conv, &delta}) {
                     q->first[q->n] = i;
                     q->rows[q->n] = m;
                 }
                 conv.state[conv.n] = seq_state(s, S.past);
-                conv.snap[conv.n++] = snap ? snap + (S.past - state_) : nullptr;
+                conv.snap[conv.n++] = snap ? snap_ptr(snap, (size_t) (S.past - state_)) : nullptr;
                 delta.state[delta.n] = seq_state(s, S.s);
-                delta.snap[delta.n++] = snap ? snap + (S.s - state_) : nullptr;
+                delta.snap[delta.n++] = snap ? snap_ptr(snap, (size_t) (S.s - state_)) : nullptr;
             }
             q4_gdn_decode_fused_seqs(qkv_gate_, beta_alpha_, fp(B.conv), conv, qkv_, alpha_, beta_,
                                      fp(B.dt), fp(B.a), delta, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
@@ -2355,15 +2361,17 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
         q4_gdn_decode_fused(qkv_gate_, beta_alpha_, fp(B.conv), S.past, qkv_, alpha_, beta_,
                             fp(B.dt), fp(B.a), S.s, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
                             s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
-                            snap_bits_ ? snap_at_ + (S.past - state_) : nullptr,
-                            snap_bits_ ? snap_at_ + (S.s - state_) : nullptr,
-                            rec_n_, snap_bits_);
+                            snap_bits_ ? snap_ptr(snap_at_, (size_t) (S.past - state_)) : nullptr,
+                            snap_bits_ ? snap_ptr(snap_at_, (size_t) (S.s - state_)) : nullptr,
+                            snap_stride_, snap_bits_, (int) snap_dtype_, d_snap_ovf_);
         lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
         return;
     }
 #if defined(STRATA_GPU_METAL)
     if (rows_of_ && opt_.metal_optimize && B.wqkv_gate.p && B.beta_alpha.p && s_dim_ == 128 && n < 16) {
         SeqStates conv, delta;
+        conv.snap_fmt = delta.snap_fmt = (int) snap_dtype_;
+        conv.snap_ovf = delta.snap_ovf = d_snap_ovf_;
         bool fits = true;
         for (int i = 0, m; i < n; i += m) {
             const int s = rows_of_[i].seq;
@@ -2372,15 +2380,15 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                 fits = false;
                 break;
             }
-            float* snap = rows_of_[i].snap;
+            void* snap = rows_of_[i].snap;
             for (SeqStates* q : {&conv, &delta}) {
                 q->first[q->n] = i;
                 q->rows[q->n] = m;
             }
             conv.state[conv.n] = seq_state(s, S.past);
-            conv.snap[conv.n++] = snap ? snap + (S.past - state_) : nullptr;
+            conv.snap[conv.n++] = snap ? snap_ptr(snap, (size_t) (S.past - state_)) : nullptr;
             delta.state[delta.n] = seq_state(s, S.s);
-            delta.snap[delta.n++] = snap ? snap + (S.s - state_) : nullptr;
+            delta.snap[delta.n++] = snap ? snap_ptr(snap, (size_t) (S.s - state_)) : nullptr;
         }
         if (fits && conv.n >= 1 && conv.n <= 16) {
             const Dev* ws[2] = {&B.wqkv_gate, &B.beta_alpha};
@@ -2394,7 +2402,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                               (d_inner_ % 32 == 0);
             q4_gdn_decode_fused_seqs(qkv_gate_, beta_alpha_, fp(B.conv), conv, qkv_, alpha_, beta_,
                                      fp(B.dt), fp(B.a), delta, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
-                                     s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, rec_n_);
+                                     s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_stride_);
             lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
             return;
         }
@@ -2500,18 +2508,20 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
     if (rows_of_) {
 #if !defined(STRATA_GPU_METAL)
         SeqStates conv, delta;
+        conv.snap_fmt = delta.snap_fmt = (int) snap_dtype_;
+        conv.snap_ovf = delta.snap_ovf = d_snap_ovf_;
         for (int i = 0, m; i < n && conv.n < SeqStates::kMax; i += m) {
             const int s = rows_of_[i].seq;
             m = i + 1 < n && rows_of_[i + 1].seq == s ? 2 : 1;
-            float* snap = rows_of_[i].snap;
+            void* snap = rows_of_[i].snap;
             for (SeqStates* q : {&conv, &delta}) {
                 q->first[q->n] = i;
                 q->rows[q->n] = m;
             }
             conv.state[conv.n] = seq_state(s, S.past);
-            conv.snap[conv.n++] = snap ? snap + (S.past - state_) : nullptr;
+            conv.snap[conv.n++] = snap ? snap_ptr(snap, (size_t) (S.past - state_)) : nullptr;
             delta.state[delta.n] = seq_state(s, S.s);
-            delta.snap[delta.n++] = snap ? snap + (S.s - state_) : nullptr;
+            delta.snap[delta.n++] = snap ? snap_ptr(snap, (size_t) (S.s - state_)) : nullptr;
         }
         if (n <= SeqStates::kMax) {
             conv4_silu_seqs(proj, conv, fp(B.conv), qkv_, conv_dim_, st_);
@@ -2524,20 +2534,23 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
         for (int i = 0, m; i < n; i += m) {
             const int s = rows_of_[i].seq;
             m = i + 1 < n && rows_of_[i + 1].seq == s ? 2 : 1;
-            float* snap = rows_of_[i].snap;
+            void* snap = rows_of_[i].snap;
             const size_t c = (size_t) i * conv_dim_, h = (size_t) i * v_heads_, d = (size_t) i * d_inner_;
             conv4_silu(proj + c, seq_state(s, S.past), fp(B.conv), qkv_ + c, conv_dim_, m, st_,
-                       snap ? snap + (S.past - state_) : nullptr, rec_n_, snap ? 1u : 0u);
+                       snap ? snap_ptr(snap, (size_t) (S.past - state_)) : nullptr, snap_stride_, snap ? 1u : 0u,
+                       (int) snap_dtype_, d_snap_ovf_);
             gdn_step_sigmoid(qkv_ + c, alpha + h, beta + h, fp(B.dt), fp(B.a), seq_state(s, S.s), z + d,
                              fp(B.o_norm), gated_ + d, s_dim_, v_heads_, k_heads_, m, rms_eps_, st_,
-                             snap ? snap + (S.s - state_) : nullptr, rec_n_, snap ? 1u : 0u);
+                             snap ? snap_ptr(snap, (size_t) (S.s - state_)) : nullptr, snap_stride_, snap ? 1u : 0u,
+                             (int) snap_dtype_, d_snap_ovf_);
         }
         lin(B.wo, gated_, ao_, n);
         return;
     }
 
     conv4_silu(proj, S.past, fp(B.conv), qkv_, conv_dim_, n, st_,
-               snap_bits_ ? snap_at_ + (S.past - state_) : nullptr, rec_n_, snap_bits_);
+               snap_bits_ ? snap_ptr(snap_at_, (size_t) (S.past - state_)) : nullptr, snap_stride_, snap_bits_,
+               (int) snap_dtype_, d_snap_ovf_);
 #ifdef STRATA_POLY_GDN_MMA
     if (!(gdn_mma_.enabled() && !recording_ &&
           gdn_mma_step_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), S.s, z, fp(B.o_norm), gated_,
@@ -2545,7 +2558,8 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
 #endif
     gdn_step_sigmoid(qkv_, alpha, beta, fp(B.dt), fp(B.a), S.s, z, fp(B.o_norm), gated_,
                      s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
-                     snap_bits_ ? snap_at_ + (S.s - state_) : nullptr, rec_n_, snap_bits_);
+                     snap_bits_ ? snap_ptr(snap_at_, (size_t) (S.s - state_)) : nullptr, snap_stride_, snap_bits_,
+                     (int) snap_dtype_, d_snap_ovf_);
     lin(B.wo, gated_, ao_, n);
 }
 
@@ -3543,8 +3557,8 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_,
                        st_, nullptr, axes, sections_, at + 1);
         const long long* d_epos = pool->d_eff_pos(S.basin_layer);
-        const int eff_room =
-            (pos + n <= res) ? std::min({room(n), res, opt_.max_context}) : std::min(res, opt_.max_context);
+        const int eff_room = (pos + n <= res) ? std::min({room(n), res, opt_.max_context})
+                                              : std::min(res, opt_.max_context);
         const int64_t bucket_pos = (pos + n <= res) ? (pos + n - 1) : (int64_t) res - 1;
         const size_t kv_stride = (size_t) n_kv_ * head_dim_;
         const size_t hq_stride = (size_t) n_head_ * head_dim_;
@@ -3556,8 +3570,8 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             if (!(fdec_ && bucket_pos >= fdec_from_ &&
                   fdec_f16(q_t, hk, hv, pos + t, 1, d_epos, eff_room, out_t, head_dim_, n_head_, n_kv_, attn_scale_,
                            score_, score_floats_, st_)))
-                attend(q_t, hk, hv, pos + t, 1, score_, chunk_, out_t, head_dim_, n_head_, n_kv_, attn_scale_, st_, 0,
-                       0, false, d_epos, eff_room, 0, Kvq8{}, Kvq8{}, nullptr, score_floats_);
+                attend(q_t, hk, hv, pos + t, 1, score_, chunk_, out_t, head_dim_, n_head_, n_kv_, attn_scale_, st_,
+                       0, 0, false, d_epos, eff_room, 0, Kvq8{}, Kvq8{}, nullptr, score_floats_);
         }
         pool->submit_lookahead_graph_f32(S.basin_layer, q_ + (size_t) (n - 1) * hq_stride, st_);
     } else if (n == 1) {
@@ -3840,26 +3854,26 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
     const size_t iq = (size_t) idx_heads_ * idx_dim_;
     const bool use_qsa_sel = layer_uses_basinkv_qsa(S.il) && S.idx_pool != nullptr && basin_qsa_buf_ != nullptr;
 
+    const bool want_idx = (B.idx_block > 0 && !basinkv_on()) || use_qsa_sel;
     bool idx_proj_done = false;
     bool qkv_proj_done = false;
 #if !defined(STRATA_GPU_METAL)
-    if (B.idx_block > 0) {
-        const Dev* ws5[5] = {&B.wq, &B.wk, &B.wv, &B.idx_q_proj, &B.idx_k_proj};
-        float* ys5[5] = {qg_, kraw_, v_, idx_qraw_, idx_kraw_};
-        if (lin_mixed(ws5, ys5, 5, n)) idx_proj_done = qkv_proj_done = true;
-    }
-    if (!qkv_proj_done) {
-        const Dev* ws3[3] = {&B.wq, &B.wk, &B.wv};
-        float* ys3[3] = {qg_, kraw_, v_};
-        qkv_proj_done = lin_mixed(ws3, ys3, 3, n);
+    if (!store_only) {
+        if (want_idx) {
+            const Dev* ws5[5] = {&B.wq, &B.wk, &B.wv, &B.idx_q_proj, &B.idx_k_proj};
+            float* ys5[5] = {qg_, kraw_, v_, idx_qraw_, idx_kraw_};
+            if (lin_mixed(ws5, ys5, 5, n)) idx_proj_done = qkv_proj_done = true;
+        }
+        if (!qkv_proj_done) {
+            const Dev* ws3[3] = {&B.wq, &B.wk, &B.wv};
+            float* ys3[3] = {qg_, kraw_, v_};
+            qkv_proj_done = lin_mixed(ws3, ys3, 3, n);
+        }
     }
 #endif
-
-    if ((B.idx_block > 0 && !basinkv_on()) || use_qsa_sel) {
-        if (!idx_proj_done) {
-            if (store_only) lin(B.idx_k_proj, xn_, idx_kraw_, n, xq_);
-            else lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, xq_);
-        }
+    if (want_idx) {
+        if (store_only) lin(B.idx_k_proj, xn_, idx_kraw_, n, xq_);
+        else if (!idx_proj_done) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, xq_);
         if (n <= Q4IdxSeqs::kMax) {
             Q4IdxSeqs iseq;
             for (int r = 0; r < n; ++r) {
@@ -3956,13 +3970,11 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
         const long long* ai = at + 2 * i;
         m = i + 1 < n && rows_of_[i + 1].seq == r.seq ? 2 : 1;
 #if defined(STRATA_GPU_METAL)
-        if (!batch_kv_f16) {
-            if (!store_only)
-                head_norm_rope(qg_ + 2 * (size_t) i * hq, 2 * head_dim_, fp(B.q_norm), q_ + (size_t) i * hq, head_dim_,
-                               n_head_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
-            head_norm_rope(kraw_ + (size_t) i * kv, head_dim_, fp(B.k_norm), k_ + (size_t) i * kv, head_dim_,
-                           n_kv_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
-        }
+        if (!store_only)
+            head_norm_rope(qg_ + 2 * (size_t) i * hq, 2 * head_dim_, fp(B.q_norm), q_ + (size_t) i * hq, head_dim_,
+                           n_head_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
+        head_norm_rope(kraw_ + (size_t) i * kv, head_dim_, fp(B.k_norm), k_ + (size_t) i * kv, head_dim_,
+                       n_kv_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
 #endif
         if (basinkv_on()) {
             BasinKvPool* pool = basinkv_of(r.seq);
@@ -3973,22 +3985,27 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
             const bool graph_cap = recording_ && !direct_;
             if (!graph_cap && S.il == n_layer_) pool->pad_zeros_to(S.basin_layer, (int32_t) r.pos, st_);
             if (graph_cap) {
-                if (m != 1) throw std::logic_error("BasinKV graph capture supports single-token decode only");
-                pool->append_decode_token_graph_f32(S.basin_layer, k_ + (size_t) i * kv, v_ + (size_t) i * kv, ai, st_);
                 const long long* d_epos = pool->d_eff_pos(S.basin_layer);
                 const int64_t keep = pos_;
                 pos_ = r.pos;
-                const int r_room = room(1);
+                const int r_room = room(m);
                 pos_ = keep;
-                const int eff_room = r.pos < res ? std::min({r_room, res, opt_.max_context}) : std::min(res, opt_.max_context);
-                const int64_t bucket_pos = r.pos < res ? r.pos : (int64_t) res - 1;
-                if (!(fdec_ && bucket_pos >= fdec_from_ &&
-                      fdec_f16(q_ + (size_t) i * hq, hk, hv, r.pos, 1, d_epos, eff_room, att_ + (size_t) i * hq,
-                               head_dim_, n_head_, n_kv_, attn_scale_, score_, score_floats_, st_)))
-                    attend(q_ + (size_t) i * hq, hk, hv, r.pos, 1, score_, chunk_, att_ + (size_t) i * hq, head_dim_,
-                           n_head_, n_kv_, attn_scale_, st_, 0, 0, false, d_epos, eff_room, 0, Kvq8{}, Kvq8{}, nullptr,
-                           score_floats_);
-                pool->submit_lookahead_graph_f32(S.basin_layer, q_ + (size_t) i * hq, st_);
+                const int eff_room = (r.pos + m <= res) ? std::min({r_room, res, opt_.max_context})
+                                                        : std::min(res, opt_.max_context);
+                const int64_t bucket_pos = (r.pos + m <= res) ? (r.pos + m - 1) : (int64_t) res - 1;
+                for (int t = 0; t < m; ++t) {
+                    pool->append_decode_token_graph_f32(S.basin_layer, k_ + (size_t) (i + t) * kv,
+                                                        v_ + (size_t) (i + t) * kv, ai + 2 * t, st_);
+                    const float* q_t = q_ + (size_t) (i + t) * hq;
+                    float* out_t = att_ + (size_t) (i + t) * hq;
+                    if (!(fdec_ && bucket_pos >= fdec_from_ &&
+                          fdec_f16(q_t, hk, hv, r.pos + t, 1, d_epos, eff_room, out_t, head_dim_, n_head_, n_kv_,
+                                   attn_scale_, score_, score_floats_, st_)))
+                        attend(q_t, hk, hv, r.pos + t, 1, score_, chunk_, out_t, head_dim_, n_head_, n_kv_,
+                               attn_scale_, st_, 0, 0, false, d_epos, eff_room, 0, Kvq8{}, Kvq8{}, nullptr,
+                               score_floats_);
+                }
+                pool->submit_lookahead_graph_f32(S.basin_layer, q_ + (size_t) (i + m - 1) * hq, st_);
             } else {
                 const int blk_sz = pool->config().block_size;
                 for (int off = 0; off < m;) {
@@ -4492,25 +4509,48 @@ void Qwen4::route(int, const float* logits, int32_t, int* ids, float* w, float* 
 }
 
 void Qwen4::slots_moved() {
-    if (!(opt_.cache_bias > 0.f)) return;
+    const bool want_dec = opt_.cache_bias > 0.f;
+    const bool want_pf = opt_.prefill_cache_bias > 0.f;
+    if (!want_dec && !want_pf) return;
     const size_t ne = (size_t) n_expert_;
-    std::vector<float> b(layers_.size() * ne, 0.f);
-    if (b.empty()) return;
-    for (size_t il = 0; il < layers_.size(); ++il) {
-        const Layer& L = layers_[il];
-        if (!L.moe) continue;
-        const size_t nslot = std::min(ne, L.slot.size());
-        for (size_t e = 0; e < nslot; ++e)
-            if (L.slot[e]) b[il * ne + e] = opt_.cache_bias;
+    const size_t total = layers_.size() * ne;
+    if (total == 0) return;
+    std::vector<float> b_dec, b_pf;
+    if (want_dec) {
+        b_dec.assign(total, 0.f);
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            const Layer& L = layers_[il];
+            if (!L.moe) continue;
+            const size_t nslot = std::min(ne, L.slot.size());
+            for (size_t e = 0; e < nslot; ++e)
+                if (L.slot[e]) b_dec[il * ne + e] = opt_.cache_bias;
+        }
+        if (!cache_b_) cache_b_ = (float*) dmalloc(b_dec.size() * sizeof(float), "scratch");
+        h2d(cache_b_, b_dec.data(), b_dec.size() * sizeof(float));
     }
-    if (!cache_b_) cache_b_ = (float*) dmalloc(b.size() * sizeof(float), "scratch");
-    h2d(cache_b_, b.data(), b.size() * sizeof(float));
+    if (want_pf) {
+        b_pf.assign(total, 0.f);
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            const Layer& L = layers_[il];
+            if (!L.moe) continue;
+            const size_t nslot = std::min(ne, L.slot.size());
+            for (size_t e = 0; e < nslot; ++e)
+                if (L.slot[e]) b_pf[il * ne + e] = opt_.prefill_cache_bias;
+        }
+        if (!prefill_cache_b_) prefill_cache_b_ = (float*) dmalloc(b_pf.size() * sizeof(float), "scratch");
+        h2d(prefill_cache_b_, b_pf.data(), b_pf.size() * sizeof(float));
+    }
     sync_st("cache bias");
 }
 
 bool Qwen4::route_card(int il, int n, int32_t* ids, float* w) {
     if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && n < kStageRows) {
         route_rows_card(n, kGateSoftmaxLogitAdd, 1.f, cache_b_ + (size_t) il * n_expert_, nullptr, true, 0.f, ids, w);
+        return true;
+    }
+    if (prefill_bias_active(n) && prefill_cache_b_) {
+        route_rows_card(n, kGateSoftmaxLogitAdd, 1.f, prefill_cache_b_ + (size_t) il * n_expert_, nullptr, true, 0.f,
+                        ids, w);
         return true;
     }
     route_rows_card(n, 0, 1.f, nullptr, nullptr, true, 0.f, ids, w);

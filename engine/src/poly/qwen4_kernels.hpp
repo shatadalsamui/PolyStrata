@@ -70,7 +70,8 @@ void q4_ple_gate_norm(const float* ple_k, const float* ple_v, const float* hidde
 /// and advances hist [D, hist_len] (oldest-first per channel). Supports window snapshots via snap / stride / snaps.
 void q4_ple_conv_res(const float* conv_in, const float* gated, const float* w_conv,
                      float* hist, float* hidden, int channels, int conv_k, int dil, int rows,
-                     void* stream, float* snap = nullptr, size_t stride = 0, unsigned snaps = 0);
+                     void* stream, void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+                     int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
 
 /// Multi-sequence variant of q4_ple_conv_res for Engine::step().
 void q4_ple_conv_res_seqs(const float* conv_in, const float* gated, const float* w_conv,
@@ -144,8 +145,9 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                          float* past, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
                          const float* dt, const float* a, float* state, const float* o_norm,
                          float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
-                         float eps, void* stream, float* snap_past = nullptr, float* snap_state = nullptr,
-                         size_t stride = 0, unsigned snaps = 0);
+                         float eps, void* stream, void* snap_past = nullptr, void* snap_state = nullptr,
+                         size_t stride = 0, unsigned snaps = 0,
+                         int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
 
 #if !defined(STRATA_GPU_METAL)
 /// Multi-sequence variant of q4_gdn_decode_fused for Engine::step() (replaces 2x q4_split_2d + conv4_silu_seqs +
@@ -212,6 +214,14 @@ void q4_shexp_gate_mul(const float* w_gate, const float* xn, float* fo, int n_em
 bool q4_gr_up_gate_mean_quant(const void* w_up, int w_type, const void* lo_q8, const float* gr_xn,
                               float* out, void* out_xq, int n_embd, int hc, int hc_lr, int rows, void* stream);
 #else
+/// Multi-sequence variant of q4_gdn_decode_fused for Engine::step() (replaces 2x q4_split_2d + conv4_silu_seqs +
+/// gdn_step_seqs_sigmoid + B.wo Q8_1 quant: 8 launches -> 3 launches across all sequences in one pass).
+void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                              const SeqStates& seqs_conv, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
+                              const float* dt, const float* a, const SeqStates& seqs_gdn, const float* o_norm,
+                              float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
+                              float eps, void* stream);
+
 // ---- 6. CUDA/HIP Fused MoE & GR Acceleration Kernels ----
 
 /// Fused SwiGLU clamp + Q8_1 quantization directly into q8 (separate gate [rows, n] and up [rows, n]; n % 32 == 0).
