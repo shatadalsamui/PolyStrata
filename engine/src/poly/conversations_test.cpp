@@ -4,16 +4,22 @@
 //   g++ -std=c++20 src/poly/conversations_test.cpp src/poly/spill.cpp -o conversations_test && ./conversations_test
 #include "conversations.hpp"
 #include "checkpoint_dtype.hpp"
+#include "shared_prefix_writer.hpp"
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <random>
 #include <thread>
 
 using strata::poly::CacheOptions;
 using strata::poly::Conversations;
+using strata::poly::DiskPrefixLoad;
+using strata::poly::PrefixStreamLoader;
 
 namespace {
 
@@ -34,6 +40,7 @@ struct Fake {
     static constexpr int64_t ctx = 1 << 16;
     uint64_t h = 1;
     int64_t at = 0, read = 0;
+    mutable int64_t save_state_calls = 0;
     mutable int64_t save_rows_calls = 0;
     int64_t load_rows_calls = 0;
     size_t state = 8;   // bytes a checkpoint takes; the hash is the first 8
@@ -47,7 +54,10 @@ struct Fake {
         }
     }
     size_t state_bytes() const { return state; }
-    void save_state(uint8_t* dst) const { std::memcpy(dst, &h, 8); }
+    void save_state(uint8_t* dst) const {
+        ++save_state_calls;
+        std::memcpy(dst, &h, 8);
+    }
     void load_state(const uint8_t* src, int64_t pos) { std::memcpy(&h, src, 8), at = pos; }
     size_t row_bytes() const { return 16; }
     void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
@@ -1864,12 +1874,15 @@ void conv_disk_spill_and_restore_cases() {
             return from;
         };
 
+        const auto room_path = [&](const std::vector<int32_t>& ids) {
+            return d / strata::poly::conv_filename(strata::poly::conv_file_key<TestHasher>(kBinds, ids.data(), 1499));
+        };
         std::vector<int32_t> s1 = text(501, 1500), s2 = text(502, 1500), s3 = text(503, 1500), s4 = text(504, 1500);
         load_room(s1);
         load_room(s2);   // admit=false -> direct sync spill of s1!
-        std::this_thread::sleep_for(std::chrono::milliseconds(15));
         load_room(s3);   // direct sync spill of s2!
-        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        const fs::path s2_path = room_path(s2);
+        fs::last_write_time(room_path(s1), fs::last_write_time(s2_path) - std::chrono::hours(1));
         load_room(s4);   // direct sync spill of s3 -> quota (110 KiB) MUST prune oldest (s1)!
         check(kept.parked() == 0 && kept.disk_conv_count() == 2,
               "direct sync fallback + LRU quota kept 2 newest rooms and pruned oldest from disk_convs_");
@@ -1878,10 +1891,15 @@ void conv_disk_spill_and_restore_cases() {
         check(kept.max_reach(s2 + text(505, 5)) == 1499, "room s2 still indexed on disk");
         check(kept.max_reach(s3 + text(505, 5)) == 1499, "room s3 still indexed on disk");
 
-        // Corrupt s2 on disk (flip 1 byte near end) -> Pass 1 must detect bad checksum, unlink s2,
-        // leave current room s4 + Engine 100% UNTOUCHED, and fall back cleanly!
-        const uint64_t s2_key = strata::poly::conv_file_key<TestHasher>(kBinds, s2.data(), 1499);
-        const fs::path s2_path = d / strata::poly::conv_filename(s2_key);
+        // Switching to a short prefix of s2 spills s4. Give all three files room so a timestamp tie
+        // cannot evict s2 before Pass 1 gets to verify it.
+        const fs::path s3_path = room_path(s3);
+        fs::last_write_time(s2_path, fs::last_write_time(s3_path));
+        w->configure(160ULL << 10, 1ULL << 20);
+        std::vector<int32_t> s2_short(s2.begin(), s2.begin() + 800);
+        load_room(s2_short);
+
+        // Corrupt s2 on disk. Pass 1 must detect the bad checksum and fall back to the current prefix.
         check(fs::exists(s2_path), "s2 file exists before corruption");
         {
             std::fstream rw(s2_path, std::ios::binary | std::ios::in | std::ios::out);
@@ -1891,32 +1909,35 @@ void conv_disk_spill_and_restore_cases() {
             b ^= 0x55;
             rw.seekp(-16, std::ios::end);
             rw.write(&b, 1);
+            rw.close();
+            check(rw.good(), "s2 corruption was written");
         }
-        // Load a shorter prefix of s2 (first 800 tokens) into cur_ (keep s4 out of spill by raising park_min? No,
-        // s4 spills and prunes oldest, leaving s4 + s2 on disk; keep s4 alive as verified file for protect & Pass-2!).
-        std::vector<int32_t> s2_short(s2.begin(), s2.begin() + 800);
-        load_room(s2_short);
         const int64_t r_corrupt = kept.resume(s2 + text(506, 5));
         check(r_corrupt == 800 && eng.at == 800 && !fs::exists(s2_path),
               "Pass-1 corruption unlinked corrupt own file, left Engine/cur_ untouched, and fell back to cur_");
 
         // Verify ScopedRestoreProtect prevents prune_dir_to_budget from deleting active restore file (s4).
-        const uint64_t s4_key = strata::poly::conv_file_key<TestHasher>(kBinds, s4.data(), 1499);
-        const fs::path s4_path = d / strata::poly::conv_filename(s4_key);
+        const fs::path s4_path = room_path(s4);
         check(fs::exists(s4_path), "s4 exists before protect_restore check");
         {
-            auto rprot = w->protect_restore(s4_path);
-            auto pr = w->prune_dir_to_budget(d, kBinds, 0, 0, {});
-            check(pr.empty() && fs::exists(s4_path), "ScopedRestoreProtect blocks LRU prune of active restore file");
+            auto rprot = w->protect_restore(d / "." / s4_path.filename());
+            const auto pruned = w->prune_dir_to_budget(d, kBinds, 0, 0, {});
+            check(fs::exists(s4_path), "ScopedRestoreProtect blocks LRU prune of active restore file");
+            check(pruned == std::vector<std::string>{s3_path.filename().string()} && !fs::exists(s3_path) &&
+                      fs::exists(foreign_file),
+                  "LRU prune removes only the unprotected own file");
         }
 
-        // Test P1-6: Pass-2 failure mid-segment (injected throw in load_rows) resets Engine & cur_ cleanly -> returns 0!
+        // An injected failure in Pass 2 resets both the engine and the current slot.
         fail_load_rows_second = true;
         eng.seg_calls = 0;
         const int64_t r_p2 = kept.resume(s4 + text(507, 5));
         fail_load_rows_second = false;
-        check(r_p2 == 0 && kept.seq().empty() && eng.at == 0,
+        check(eng.seg_calls == 1 && r_p2 == 0 && kept.seq().empty() && eng.at == 0,
               "P1-6: Pass-2 failure resets Engine & cur_ cleanly and returns 0 (never half-loaded!)");
+        const auto pruned = w->prune_dir_to_budget(d, kBinds, 0, 0, {});
+        check(pruned == std::vector<std::string>{s4_path.filename().string()} && !fs::exists(s4_path),
+              "LRU prune removes the restore file after its guard is released");
 
         // Test disk-full refusal: set impossible free floor -> write skipped cleanly, no .part left behind.
         w->configure(16ULL << 20, std::numeric_limits<uint64_t>::max() / 2);
@@ -1933,8 +1954,876 @@ void conv_disk_spill_and_restore_cases() {
     fs::remove_all(tmp, ec);
 }
 
+
+void spill_read_pin_releases_heap() {
+    // 1. Spill::ReadPin keeps blob readable across release() until unpin_read(), AND release() -> pin_read() ->
+    //    unpin_read() never leaks used_=true (heap_ is freed once written to temp spill file).
+    auto s = std::make_shared<strata::poly::Spill>(4096);
+    uint8_t* p = s->data();
+    check(p != nullptr, "Spill::ReadPin(s): allocated");
+    for (size_t i = 0; i < 4096; ++i) p[i] = (uint8_t) ((i * 7 + 3) & 0xFF);
+    strata::poly::Spill::ReadPin pin(s);
+    check((bool) pin && pin.bytes() == 4096, "Spill::ReadPin(s): pinned before release()");
+    s->release();
+    bool intact = true;
+    for (size_t i = 0; i < 4096; ++i)
+        if (pin.data()[i] != (uint8_t) ((i * 7 + 3) & 0xFF)) intact = false;
+    check(intact, "Spill::ReadPin: payload stays valid after release()");
+    pin.reset();
+
+    // Exercise release() -> pin_read() -> unpin_read() (previously leaked used_=true, preventing heap_ free).
+    auto s2 = std::make_shared<strata::poly::Spill>(4096);
+    uint8_t* p2 = s2->data();
+    check(p2 != nullptr, "Spill::ReadPin(s2): allocated");
+    for (size_t i = 0; i < 4096; ++i) p2[i] = (uint8_t) ((i * 11 + 5) & 0xFF);
+    s2->release();
+    {
+        strata::poly::Spill::ReadPin pin2(s2);
+        check((bool) pin2, "Spill::ReadPin(s2): pin_read after release()");
+        bool intact2 = true;
+        for (size_t i = 0; i < 4096; ++i)
+            if (pin2.data()[i] != (uint8_t) ((i * 11 + 5) & 0xFF)) intact2 = false;
+        check(intact2, "Spill::ReadPin(s2): payload intact after release() -> pin_read()");
+    }
+    const char* no_spill = std::getenv("STRATA_NO_SPILL");
+    if (!no_spill || std::atoi(no_spill) == 0) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while ((s->has_heap() || s2->has_heap()) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(!s->has_heap() && !s2->has_heap(),
+              "Spill::unpin_read() must free heap_ once filed without leaking used_=true");
+    }
+}
+
+void pin_current_idempotent_and_resident_transitions() {
+    using PinDiskInfo = Conversations<Fake>::PinDiskInfo;
+    Chat c(options(0, 0));
+    const std::vector<int32_t> sys_a = text(951, 512);
+    const std::vector<int32_t> sys_b = text(952, 512);
+    const std::vector<int32_t> other = text(953, 300);
+
+    // Helper: read exact token list into cur_ with reply=0.
+    auto load_exact = [&](const std::vector<int32_t>& toks) {
+        std::vector<int32_t> copy = toks;
+        c.ask(copy, /*reply=*/0);
+    };
+    auto find_resident = [&](const std::string& slot_name) -> int {
+        for (const auto& info : c.kept.pinned_info())
+            if (info.name == slot_name) return info.resident ? 1 : 0;
+        return -1;
+    };
+
+    // 1. First pin_current("sys", resident=true): fresh capture, reused == false, saves state and rows.
+    load_exact(sys_a);
+    const int64_t st0 = c.e.save_state_calls;
+    const int64_t rw0 = c.e.save_rows_calls;
+    bool reused = true;
+    PinDiskInfo disk{"stale", 99, 88, true};
+    check(c.kept.pin_current("sys", /*resident=*/true, &reused, &disk) == Restored::ok,
+          "idempotent pin_current: initial capture succeeds");
+    check(!reused && disk.path.empty() && !disk.verified && disk.size == 0 && disk.mtime_ns == 0,
+          "idempotent pin_current: initial capture sets reused=false and clears disk metadata");
+    check(c.e.save_state_calls > st0 && c.e.save_rows_calls > rw0,
+          "idempotent pin_current: initial capture saves state and rows");
+
+    c.kept.set_pinned_disk_path("sys", "/tmp/pin-sys.bin", 123456, 789012345, /*verified=*/true);
+
+    // 2. Repeated pin_current("sys", resident=true) on exact same cur_: reused == true, ZERO save_state/save_rows calls.
+    const int64_t st1 = c.e.save_state_calls;
+    const int64_t rw1 = c.e.save_rows_calls;
+    reused = false;
+    disk = {};
+    check(c.kept.pin_current("sys", /*resident=*/true, &reused, &disk) == Restored::ok,
+          "idempotent pin_current: immediate repeat succeeds");
+    check(reused && disk.verified && disk.path == "/tmp/pin-sys.bin" && disk.size == 123456 &&
+              disk.mtime_ns == 789012345,
+          "idempotent pin_current: immediate repeat returns reused=true and exact disk fingerprint");
+    check(c.e.save_state_calls == st1 && c.e.save_rows_calls == rw1,
+          "idempotent pin_current: immediate repeat makes zero save_state/save_rows calls");
+
+    // 3. Switch away and re-read sys_a (cur_ has no end mark and unsaved last token row): still hits fast path!
+    load_exact(other);
+    load_exact(sys_a);
+    const int64_t st2 = c.e.save_state_calls;
+    const int64_t rw2 = c.e.save_rows_calls;
+    reused = false;
+    disk = {};
+    check(c.kept.pin_current("sys", /*resident=*/true, &reused, &disk) == Restored::ok,
+          "idempotent pin_current: repeat after switching away succeeds");
+    check(reused && disk.verified && disk.path == "/tmp/pin-sys.bin" && disk.size == 123456 &&
+              disk.mtime_ns == 789012345,
+          "idempotent pin_current: repeat after switch returns reused=true and exact disk fingerprint");
+    check(c.e.save_state_calls == st2 && c.e.save_rows_calls == rw2,
+          "idempotent pin_current: repeat after switch makes zero save_state/save_rows calls");
+
+    // 4. Same name, DIFFERENT tokens: invalidates old entry (reused == false, empty disk) and saves new content.
+    load_exact(sys_b);
+    const int64_t st3 = c.e.save_state_calls;
+    const int64_t rw3 = c.e.save_rows_calls;
+    reused = true;
+    disk = {"stale", 1, 2, true};
+    check(c.kept.pin_current("sys", /*resident=*/true, &reused, &disk) == Restored::ok,
+          "idempotent pin_current: different tokens re-pin succeeds");
+    check(!reused && disk.path.empty() && !disk.verified,
+          "idempotent pin_current: different tokens invalidates reuse and clears disk metadata");
+    check(c.e.save_state_calls > st3 && c.e.save_rows_calls > rw3,
+          "idempotent pin_current: different tokens saves new state and rows");
+    load_exact(other);
+    std::vector<int32_t> follow_b = sys_b + text(954, 16);
+    check(c.ask(follow_b, /*reply=*/1) == (int64_t) sys_b.size(),
+          "idempotent pin_current: updated pin serves new sequence");
+
+    // 5. Resident upgrade (false -> true): reuses existing slot in place with zero save_state/save_rows calls.
+    load_exact(sys_a);
+    reused = true;
+    disk = {};
+    check(c.kept.pin_current("spill_slot", /*resident=*/false, &reused, &disk) == Restored::ok,
+          "idempotent pin_current: non-resident spill pin succeeds");
+    check(!reused, "idempotent pin_current: initial non-resident pin sets reused=false");
+    c.kept.set_pinned_disk_path("spill_slot", "/tmp/pin-spill.bin", 222222, 333333333, /*verified=*/true);
+    c.kept.release();
+    check(find_resident("spill_slot") == 0, "idempotent pin_current: spill_slot starts resident=false");
+    check(c.kept.pinned_ram_blobs("spill_slot") == 0,
+          "idempotent pin_current: spill_slot blobs are not RAM-pinned before upgrade");
+
+    const int64_t st4 = c.e.save_state_calls;
+    const int64_t rw4 = c.e.save_rows_calls;
+    reused = false;
+    disk = {};
+    check(c.kept.pin_current("spill_slot", /*resident=*/true, &reused, &disk) == Restored::ok,
+          "idempotent pin_current: upgrade false -> true succeeds");
+    check(reused && disk.verified && disk.path == "/tmp/pin-spill.bin" && disk.size == 222222 &&
+              disk.mtime_ns == 333333333,
+          "idempotent pin_current: upgrade false -> true hits fast path and preserves disk fingerprint");
+    check(c.e.save_state_calls == st4 && c.e.save_rows_calls == rw4,
+          "idempotent pin_current: upgrade false -> true makes zero save_state/save_rows calls");
+    check(find_resident("spill_slot") == 1 && c.kept.pinned_ram_blobs("spill_slot") > 0,
+          "idempotent pin_current: spill_slot upgraded to resident=true with RAM-pinned blobs");
+
+    // 6. In-place resident downgrade (true -> false) on unshared blobs: reused == true, ZERO save_state/save_rows,
+    //    resident flips to false, and blobs are unpinned from RAM.
+    load_exact(sys_b);
+    c.kept.set_pinned_disk_path("sys", "/tmp/pin-sys-b.bin", 444444, 555555555, /*verified=*/true);
+    check(find_resident("sys") == 1 && c.kept.pinned_ram_blobs("sys") > 0,
+          "idempotent pin_current: sys starts resident=true with RAM-pinned blobs before downgrade");
+    const int64_t st5 = c.e.save_state_calls;
+    const int64_t rw5 = c.e.save_rows_calls;
+    reused = false;
+    disk = {};
+    check(c.kept.pin_current("sys", /*resident=*/false, &reused, &disk) == Restored::ok,
+          "idempotent pin_current: in-place downgrade true -> false succeeds");
+    check(reused && disk.verified && disk.path == "/tmp/pin-sys-b.bin" && disk.size == 444444 &&
+              disk.mtime_ns == 555555555,
+          "idempotent pin_current: in-place downgrade returns reused=true and preserves disk fingerprint");
+    check(c.e.save_state_calls == st5 && c.e.save_rows_calls == rw5,
+          "idempotent pin_current: in-place downgrade makes zero save_state/save_rows calls");
+    check(find_resident("sys") == 0 && c.kept.pinned_ram_blobs("sys") == 0,
+          "idempotent pin_current: in-place downgrade clears resident and unpins unshared blobs");
+
+    // 7. Shared-blob safety across two resident pins: downgrading shared_a must NOT unpin blobs shared with shared_b!
+    const std::vector<int32_t> sys_shared = text(955, 512);
+    load_exact(sys_shared);
+    check(c.kept.pin_current("shared_a", /*resident=*/true) == Restored::ok,
+          "shared-blob downgrade: pin shared_a succeeds");
+    check(c.kept.pin_current("shared_b", /*resident=*/true) == Restored::ok,
+          "shared-blob downgrade: pin shared_b from same cur_ succeeds");
+    const size_t shared_b_pinned_before = c.kept.pinned_ram_blobs("shared_b");
+    check(shared_b_pinned_before > 0 && c.kept.pinned_ram_blobs("shared_a") > 0,
+          "shared-blob downgrade: both shared pins have RAM-pinned blobs");
+
+    const int64_t st6 = c.e.save_state_calls;
+    const int64_t rw6 = c.e.save_rows_calls;
+    reused = false;
+    check(c.kept.pin_current("shared_a", /*resident=*/false, &reused) == Restored::ok,
+          "shared-blob downgrade: downgrade shared_a succeeds");
+    check(reused && c.e.save_state_calls == st6 && c.e.save_rows_calls == rw6,
+          "shared-blob downgrade: downgrade shared_a is in-place with zero saves");
+    check(find_resident("shared_a") == 0 && find_resident("shared_b") == 1,
+          "shared-blob downgrade: shared_a is spill while shared_b remains resident");
+    check(c.kept.pinned_ram_blobs("shared_b") == shared_b_pinned_before,
+          "shared-blob downgrade: blobs shared with resident shared_b stay RAM-pinned");
+
+    // Once shared_b is also downgraded, all shared blobs unpin cleanly.
+    reused = false;
+    check(c.kept.pin_current("shared_b", /*resident=*/false, &reused) == Restored::ok,
+          "shared-blob downgrade: downgrade shared_b succeeds");
+    check(reused && find_resident("shared_b") == 0 && c.kept.pinned_ram_blobs("shared_b") == 0 &&
+              c.kept.pinned_ram_blobs("shared_a") == 0,
+          "shared-blob downgrade: downgrading last resident sharer unpins all shared blobs");
+
+    // 8. Disk path uniqueness + invalidate_pinned_disk_path():
+    //    Assigning the same path to shared_b must invalidate shared_a's stale claim, and invalidate_pinned_disk_path
+    //    must clear only the matching path.
+    c.kept.set_pinned_disk_path("shared_a", "/tmp/shared-pin.bin", 1000, 2000, /*verified=*/true);
+    c.kept.set_pinned_disk_path("sys", "/tmp/other-pin.bin", 3000, 4000, /*verified=*/true);
+    c.kept.set_pinned_disk_path("shared_b", "/tmp/shared-pin.bin", 5000, 6000, /*verified=*/true);
+
+    disk = {"stale", 1, 2, true};
+    check(c.kept.pin_current("shared_a", /*resident=*/false, &reused, &disk) == Restored::ok && reused,
+          "disk uniqueness: shared_a still reuses in-memory entry");
+    check(disk.path.empty() && !disk.verified && disk.size == 0 && disk.mtime_ns == 0,
+          "disk uniqueness: set_pinned_disk_path on shared_b cleared shared_a's duplicate path");
+
+    disk = {};
+    check(c.kept.pin_current("shared_b", /*resident=*/false, &reused, &disk) == Restored::ok && reused,
+          "disk uniqueness: shared_b reuses in-memory entry");
+    check(disk.verified && disk.path == "/tmp/shared-pin.bin" && disk.size == 5000 && disk.mtime_ns == 6000,
+          "disk uniqueness: shared_b retains new fingerprint");
+
+    c.kept.invalidate_pinned_disk_path("/tmp/shared-pin.bin");
+    disk = {"stale", 1, 2, true};
+    check(c.kept.pin_current("shared_b", /*resident=*/false, &reused, &disk) == Restored::ok && reused,
+          "disk invalidation: shared_b still reuses in-memory entry");
+    check(disk.path.empty() && !disk.verified && disk.size == 0 && disk.mtime_ns == 0,
+          "disk invalidation: invalidate_pinned_disk_path cleared shared_b's fingerprint");
+
+    // Unrelated entry on /tmp/other-pin.bin stays intact.
+    load_exact(sys_b);
+    disk = {};
+    check(c.kept.pin_current("sys", /*resident=*/false, &reused, &disk) == Restored::ok && reused,
+          "disk invalidation: unrelated sys slot reuses");
+    check(disk.verified && disk.path == "/tmp/other-pin.bin" && disk.size == 3000 && disk.mtime_ns == 4000,
+          "disk invalidation: unrelated entry's disk fingerprint untouched");
+}
+
+void persistent_shared_prefix() {
+    namespace fs = std::filesystem;
+    constexpr char kMagic[8] = {'P', 'O', 'L', 'Y', 'S', 'E', 'S', '1'};
+    constexpr uint64_t kFrame = sizeof(kMagic) + 8 + 8;
+    constexpr size_t kPiece = 1000;
+
+    auto fnv = [](uint64_t h, const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+        return h;
+    };
+
+    const fs::path tmp_dir =
+        fs::temp_directory_path() / ("polystrata_conv_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+    check(!ec && fs::is_directory(tmp_dir), "temp dir created for persistent prefix tests");
+
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } cleanup{tmp_dir};
+
+    auto write_prefix_file = [&](Chat& src, int64_t at, uint64_t binds, const fs::path& path) {
+        const uint64_t body = src.kept.prefix_save_bytes(at, kPiece);
+        check(body > 0, "prefix_save_bytes returns positive size");
+        std::vector<uint8_t> raw;
+        uint64_t h = 1469598103934665603ull;
+        auto put = [&](const void* p, size_t n) {
+            raw.insert(raw.end(), static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n);
+            h = fnv(h, p, n);
+            return true;
+        };
+        check(put(kMagic, sizeof kMagic) && put(&binds, 8), "POLYSES1 header written");
+        check(src.kept.save_prefix(at, kPiece, put), "save_prefix succeeded");
+        check(raw.size() == sizeof(kMagic) + 8 + body, "save_prefix wrote exact prefix_save_bytes");
+        raw.insert(raw.end(), reinterpret_cast<const uint8_t*>(&h), reinterpret_cast<const uint8_t*>(&h) + 8);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(raw.data()), (std::streamsize) raw.size());
+        out.close();
+        check(out.good(), "persisted prefix file written");
+        return raw.size();
+    };
+
+    auto make_loader = [&](uint64_t want_binds, int* load_calls = nullptr, bool* unlinked_corrupt = nullptr) {
+        return [&, want_binds, load_calls, unlinked_corrupt](const std::string& path_str,
+                                                             const PrefixStreamLoader& load) -> DiskPrefixLoad {
+            if (load_calls) ++(*load_calls);
+            std::error_code e;
+            const fs::path p(path_str);
+            const uint64_t total = fs::file_size(p, e);
+            if (e || total < kFrame) return DiskPrefixLoad::corrupt;
+            std::ifstream in(p, std::ios::binary);
+            if (!in.is_open()) return DiskPrefixLoad::corrupt;
+            uint64_t h = 1469598103934665603ull;
+            auto get = [&](void* dst, size_t n) {
+                in.read(static_cast<char*>(dst), (std::streamsize) n);
+                if ((size_t) in.gcount() != n) return false;
+                h = fnv(h, dst, n);
+                return true;
+            };
+            char magic[8] = {};
+            uint64_t bound = 0;
+            if (!get(magic, 8) || std::memcmp(magic, kMagic, 8) != 0) {
+                in.close();
+                fs::remove(p, e);
+                if (unlinked_corrupt) *unlinked_corrupt = true;
+                return DiskPrefixLoad::corrupt;
+            }
+            if (!get(&bound, 8) || bound != want_binds) {
+                // Foreign binds: NEVER delete foreign file!
+                return DiskPrefixLoad::corrupt;
+            }
+            const Restored r = load(total - kFrame, Fake::ctx, kPiece, get);
+            if (r == Restored::memory) return DiskPrefixLoad::memory;
+            uint64_t want = 0;
+            bool intact = false;
+            if (r == Restored::ok) {
+                in.read(reinterpret_cast<char*>(&want), 8);
+                intact = ((size_t) in.gcount() == 8 && want == h);
+            }
+            in.close();
+            if (!intact) {
+                fs::remove(p, e);
+                if (unlinked_corrupt) *unlinked_corrupt = true;
+                return DiskPrefixLoad::corrupt;
+            }
+            return DiskPrefixLoad::ok;
+        };
+    };
+
+    const uint64_t kBindsA = 0x1122334455667788ull;
+    const uint64_t kBindsB = 0x8877665544332211ull;
+    const std::vector<int32_t> sys1 = text(701, 512);
+    const std::vector<int32_t> sys2 = text(702, 400);
+    const std::vector<int32_t> sys3 = text(703, 350);
+
+    // 1. save_prefix + pin_auto_prefix captured_new idempotency + lazy register + on-demand hydration + zero-copy reuse
+    const fs::path f1 = tmp_dir / "prefix-sys1.bin";
+    {
+        CacheOptions o = options(0, 0);
+        o.every = 200;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        Chat producer(o);
+        std::vector<int32_t> p = sys1 + text(710, 120);
+        check(producer.ask(p, 2, -1, 512, false) == 0, "producer reads prompt from 0");
+        bool cap1 = false, cap2 = true;
+        std::string disk1, disk2;
+        check(producer.kept.pin_auto_prefix(512, &cap1, &disk1) == Restored::ok && cap1 && disk1.empty(),
+              "first pin_auto_prefix reports captured_new == true");
+        const size_t written = write_prefix_file(producer, 512, kBindsA, f1);
+        check(written > 0 && producer.kept.attach_auto_prefix_disk_path(512, p, f1.string()),
+              "attach_auto_prefix_disk_path records path");
+        // Verify idempotency: second capture reports captured_new == false and returns existing disk path
+        const int64_t saves_before = producer.e.save_rows_calls;
+        check(producer.kept.pin_auto_prefix(512, &cap2, &disk2) == Restored::ok && !cap2 && disk2 == f1.string(),
+              "second pin_auto_prefix reports captured_new == false and preserves disk_path");
+        check(producer.e.save_rows_calls == saves_before, "idempotent capture does zero GPU saves");
+    }
+
+    {
+        int load_calls = 0;
+        std::FILE* log_f = std::tmpfile();
+        CacheOptions o = options(0, 0);
+        o.every = 200;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        o.log = log_f;
+        o.load_disk_prefix = make_loader(kBindsA, &load_calls);
+        Chat restarted(o);
+
+        check(restarted.kept.register_disk_auto_prefix(sys1, f1.string(), 512 * 16 + 3 * 8),
+              "lazy register_disk_auto_prefix succeeds");
+        check(restarted.kept.auto_prefix_count() == 1 && restarted.kept.auto_prefix_disk_lazy_count() == 1 &&
+                  restarted.kept.auto_prefix_bytes() == 0 && restarted.kept.auto_prefix_tokens() == 512,
+              "lazy entry uses 0 RAM/Spill bytes before matching request");
+        check(load_calls == 0, "no disk read at startup before matching request");
+
+        // Unrelated request must NOT hydrate the lazy entry!
+        std::vector<int32_t> unrelated = text(711, 100);
+        check(restarted.ask(unrelated, 1) == 0 && load_calls == 0 && restarted.kept.auto_prefix_disk_lazy_count() == 1,
+              "unrelated request leaves lazy disk prefix untouched");
+
+        // Matching request triggers on-demand hydration, resumes at 512, and leaves engine state exact!
+        std::vector<int32_t> q1 = sys1 + text(712, 80);
+        check(restarted.kept.max_reach(q1) == 512, "max_reach sees lazy disk prefix");
+        const int64_t read_before = restarted.e.read;
+        check(restarted.ask(q1, 2, -1, 512, true) == 512, "matching request hydrates lazy disk prefix and resumes at 512");
+        check(load_calls == 1 && restarted.kept.auto_prefix_disk_lazy_count() == 0 && restarted.kept.auto_prefix_bytes() > 0,
+              "exactly one disk load hydrated entry into RAM/Spill");
+        check(restarted.e.read - read_before == 80 + 2, "only suffix and reply read after disk hydration");
+
+        // Next matching request reuses hydrated entry in memory with zero disk reads and zero-copy when cur_ shares blobs!
+        const int64_t loads_before = restarted.e.load_rows_calls;
+        std::vector<int32_t> q2 = sys1 + text(713, 40);
+        check(restarted.ask(q2, 1, -1, 512, true) == 512, "second request reuses hydrated prefix");
+        check(load_calls == 1 && restarted.e.load_rows_calls == loads_before,
+              "second request does 0 disk reads and 0 GPU load_rows copies (zero-copy)");
+
+        // clear_auto_prefixes() dehydrates disk-backed entry (frees 100% RAM/Spill) while preserving reloadability
+        restarted.kept.clear_auto_prefixes();
+        check(restarted.kept.auto_prefix_count() == 1 && restarted.kept.auto_prefix_disk_lazy_count() == 1 &&
+                  restarted.kept.auto_prefix_bytes() == 0,
+              "clear_auto_prefixes dehydrates disk-backed entry and frees 100% RAM/Spill bytes");
+
+        // Wipe cur_ then send matching request -> cleanly re-hydrates from disk!
+        std::vector<int32_t> wipe = text(714, 60);
+        check(restarted.ask(wipe, 1) == 0, "wipe cur_ after dehydration");
+        std::vector<int32_t> q3 = sys1 + text(715, 50);
+        check(restarted.ask(q3, 1, -1, 512, true) == 512, "dehydrated disk prefix re-hydrates cleanly on next match");
+        check(load_calls == 2 && restarted.kept.auto_prefix_disk_lazy_count() == 0 && restarted.kept.auto_prefix_bytes() > 0,
+              "re-hydration read from disk once and restored RAM/Spill state");
+
+        if (log_f) {
+            std::fflush(log_f);
+            std::rewind(log_f);
+            char buf[2048] = {};
+            const size_t nr = std::fread(buf, 1, sizeof(buf) - 1, log_f);
+            buf[nr] = '\0';
+            std::fclose(log_f);
+            check(std::strstr(buf, "shared prefix cache: loaded 512 tokens from disk") != nullptr,
+                  "disk hydration logged expected observability line");
+            check(std::strstr(buf, "dehydrated 1 disk-backed entries") != nullptr,
+                  "dehydration logged expected observability line");
+        }
+    }
+
+    // 2. Corrupt trailing checksum & truncated file -> graceful fallback (NO crash, broken entry evicted, fallback to explicit pin or 0)
+    {
+        const fs::path f_bad_crc = tmp_dir / "prefix-bad-crc.bin";
+        const fs::path f_trunc = tmp_dir / "prefix-trunc.bin";
+        fs::copy_file(f1, f_bad_crc, fs::copy_options::overwrite_existing, ec);
+        check(!ec, "copied f1 for bad-checksum test");
+        // Flip the last byte (trailing checksum)
+        {
+            std::fstream fs_rw(f_bad_crc, std::ios::binary | std::ios::in | std::ios::out);
+            fs_rw.seekg(-1, std::ios::end);
+            char b = 0;
+            fs_rw.read(&b, 1);
+            b ^= 0xFF;
+            fs_rw.seekp(-1, std::ios::end);
+            fs_rw.write(&b, 1);
+            fs_rw.close();
+        }
+        // Truncate copy
+        fs::copy_file(f1, f_trunc, fs::copy_options::overwrite_existing, ec);
+        fs::resize_file(f_trunc, fs::file_size(f_trunc) - 64, ec);
+        check(!ec, "truncated file created");
+
+        bool unlinked_crc = false;
+        CacheOptions o = options(0, 0);
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        o.load_disk_prefix = make_loader(kBindsA, nullptr, &unlinked_crc);
+        Chat c(o);
+
+        // Add an explicit shorter pin (first 300 tokens of sys1) to verify fallback selects next best candidate!
+        std::vector<int32_t> short_pin(sys1.begin(), sys1.begin() + 300);
+        c.ask(short_pin, 0);
+        check(c.kept.pin_current("fallback_pin", true) == Restored::ok, "shorter explicit pin created");
+        std::vector<int32_t> wipe = text(720, 40);
+        c.ask(wipe, 1);
+
+        // Register corrupt checksum file (512 tokens > 300-token explicit pin)
+        check(c.kept.register_disk_auto_prefix(sys1, f_bad_crc.string(), 512 * 16 + 3 * 8),
+              "corrupt checksum file registered lazily");
+        std::vector<int32_t> q = sys1 + text(721, 30);
+        check(c.ask(q, 1) == 300, "corrupt checksum falls back cleanly to 300-token explicit pin without crashing");
+        check(c.kept.auto_prefix_count() == 0 && unlinked_crc && !fs::exists(f_bad_crc),
+              "corrupt checksum entry evicted and corrupt file unlinked");
+
+        // Now test truncated file with no fallback pin -> falls back cleanly to 0!
+        bool unlinked_trunc = false;
+        CacheOptions o2 = options(0, 0);
+        o2.auto_prefix_mib = 16;
+        o2.auto_prefix_slots = 4;
+        o2.auto_prefix_min = 256;
+        o2.load_disk_prefix = make_loader(kBindsA, nullptr, &unlinked_trunc);
+        Chat c2(o2);
+        check(c2.kept.register_disk_auto_prefix(sys1, f_trunc.string(), 512 * 16 + 3 * 8),
+              "truncated file registered lazily");
+        std::vector<int32_t> q2 = sys1 + text(722, 30);
+        check(c2.ask(q2, 1) == 0 && c2.kept.auto_prefix_count() == 0 && unlinked_trunc && !fs::exists(f_trunc),
+              "truncated file falls back cleanly to prefill from 0 and removes broken entry");
+    }
+
+    // 3. Version/model binds mismatch -> skipped cleanly WITHOUT deleting foreign file
+    {
+        const fs::path f_foreign = tmp_dir / "prefix-foreign.bin";
+        fs::copy_file(f1, f_foreign, fs::copy_options::overwrite_existing, ec);
+        check(!ec && fs::exists(f_foreign), "foreign binds file ready");
+
+        bool unlinked = false;
+        CacheOptions o = options(0, 0);
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        o.load_disk_prefix = make_loader(kBindsB, nullptr, &unlinked);   // expects B, file has A
+        Chat c(o);
+        check(c.kept.register_disk_auto_prefix(sys1, f_foreign.string(), 512 * 16 + 3 * 8),
+              "foreign file registered");
+        std::vector<int32_t> q = sys1 + text(730, 30);
+        check(c.ask(q, 1) == 0 && c.kept.auto_prefix_count() == 0,
+              "binds mismatch falls back cleanly to prefill from 0");
+        check(!unlinked && fs::exists(f_foreign), "binds mismatch MUST NOT delete foreign model's file");
+    }
+
+    // 4. Temporary memory/admit refusal keeps lazy entry intact on disk; once RAM recovers it hydrates cleanly!
+    {
+        bool allow_admit = false;
+        int load_calls = 0;
+        CacheOptions o = options(0, 0);
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        o.auto_prefix_admit = [&](size_t) { return allow_admit; };
+        o.load_disk_prefix = make_loader(kBindsA, &load_calls);
+        Chat c(o);
+        check(c.kept.register_disk_auto_prefix(sys1, f1.string(), 512 * 16 + 3 * 8), "lazy prefix registered");
+
+        std::vector<int32_t> q1 = sys1 + text(740, 20);
+        check(c.ask(q1, 1) == 0, "admit refusal falls back to prefill from 0");
+        check(c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_disk_lazy_count() == 1 && fs::exists(f1),
+              "admit refusal preserves lazy entry and disk file");
+
+        // Wipe cur_ and allow admission -> now hydrates from disk cleanly!
+        std::vector<int32_t> wipe = text(741, 40);
+        c.ask(wipe, 1);
+        allow_admit = true;
+        std::vector<int32_t> q2 = sys1 + text(742, 20);
+        check(c.ask(q2, 1) == 512 && c.kept.auto_prefix_disk_lazy_count() == 0,
+              "once RAM recovers, preserved lazy entry hydrates from disk");
+    }
+
+    // 5. Slot/budget cap enforcement & isolation from explicit pinned_ (including dehydration under tight auto_prefix_mib)
+    {
+        const fs::path f2 = tmp_dir / "prefix-sys2.bin";
+        const fs::path f3 = tmp_dir / "prefix-sys3.bin";
+        {
+            CacheOptions o = options(0, 0);
+            o.auto_prefix_mib = 16;
+            o.auto_prefix_slots = 4;
+            o.auto_prefix_min = 256;
+            Chat p(o);
+            p.e.state = 700 << 10;
+            std::vector<int32_t> a = sys2 + text(750, 20);
+            p.ask(a, 1, -1, 400, false);
+            write_prefix_file(p, 400, kBindsA, f2);
+            std::vector<int32_t> b = sys3 + text(751, 20);
+            p.ask(b, 1, -1, 350, false);
+            write_prefix_file(p, 350, kBindsA, f3);
+        }
+
+        // Tight 1 MiB budget with 700 KiB state, 2 slots: hydrating sys3 dehydrates sys2 instead of losing it,
+        // slot cap=2 refuses 3rd lazy register, and explicit pinned_ is completely untouched!
+        CacheOptions o = options(0, 0);
+        o.auto_prefix_mib = 1;
+        o.auto_prefix_slots = 2;
+        o.auto_prefix_min = 256;
+        o.load_disk_prefix = make_loader(kBindsA);
+        Chat c(o);
+        c.e.state = 700 << 10;
+
+        // Explicit pin must never be evicted
+        std::vector<int32_t> exp_tok = text(760, 300);
+        c.ask(exp_tok, 0);
+        check(c.kept.pin_current("exp_persist", true) == Restored::ok, "explicit pin created");
+        std::vector<int32_t> wipe = text(761, 40);
+        c.ask(wipe, 1);
+
+        const size_t approx2 = 700u << 10;
+        check(c.kept.register_disk_auto_prefix(sys2, f2.string(), approx2), "register sys2 (slot 1/2)");
+        check(c.kept.register_disk_auto_prefix(sys3, f3.string(), approx2), "register sys3 (slot 2/2)");
+        check(!c.kept.register_disk_auto_prefix(sys1, f1.string(), approx2), "slot cap=2 rejects 3rd lazy prefix");
+
+        // Hydrate sys2 -> uses ~700 KiB <= 1 MiB
+        std::vector<int32_t> q2 = sys2 + text(762, 15);
+        check(c.ask(q2, 1) == 400 && c.kept.auto_prefix_bytes() <= (1u << 20), "sys2 hydrated within 1 MiB");
+        c.ask(wipe, 1);
+
+        // Hydrate sys3 -> dehydrates sys2 to stay <= 1 MiB while keeping BOTH indexed!
+        std::vector<int32_t> q3 = sys3 + text(763, 15);
+        check(c.ask(q3, 1) == 350 && c.kept.auto_prefix_bytes() <= (1u << 20), "sys3 hydrated within 1 MiB");
+        check(c.kept.auto_prefix_count() == 2 && c.kept.auto_prefix_disk_lazy_count() == 1,
+              "sys2 dehydrated rather than dropped when sys3 hydrated under byte budget");
+        check(c.kept.pinned_count() == 1 && c.kept.pinned_tokens("exp_persist") == 300,
+              "explicit pin untouched by disk prefix hydration");
+
+        // sys2 still reloads cleanly from disk!
+        c.ask(wipe, 1);
+        std::vector<int32_t> q2b = sys2 + text(764, 15);
+        check(c.ask(q2b, 1) == 400 && c.kept.auto_prefix_bytes() <= (1u << 20), "dehydrated sys2 reloads cleanly");
+
+        // Verify auto_prefix_disk_paths() reports all active disk-backed entries (both hydrated and dehydrated)
+        const std::vector<std::string> paths = c.kept.auto_prefix_disk_paths();
+        check(paths.size() == 2 &&
+                  std::find(paths.begin(), paths.end(), f2.string()) != paths.end() &&
+                  std::find(paths.begin(), paths.end(), f3.string()) != paths.end(),
+              "auto_prefix_disk_paths exposes all active auto-prefix disk paths for prune protection");
+    }
+
+    // 6. Retry-save distinction: unpersisted auto-prefix hit vs explicit pinned_ hit
+    {
+        CacheOptions o = options(0, 0);
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        Chat c(o);
+
+        // Explicit pin match reports matched_explicit_pin == true (caller must NOT save into shared_prefix_dir)
+        std::vector<int32_t> exp_tok = text(770, 300);
+        c.ask(exp_tok, 0);
+        check(c.kept.pin_current("exp_only", true) == Restored::ok, "explicit pin created");
+        std::vector<int32_t> exp_req = exp_tok + text(771, 20);
+        c.ask(exp_req, 1, -1, 300, false);
+        bool cap_exp = true, hit_exp = false;
+        std::string disk_exp = "nonempty";
+        check(c.kept.pin_auto_prefix(300, &cap_exp, &disk_exp, &hit_exp) == Restored::ok && !cap_exp && hit_exp &&
+                  disk_exp.empty(),
+              "explicit pin dedup sets matched_explicit_pin=true and captured_new=false");
+
+        // Unpersisted auto-prefix: first capture has captured_new=true; if disk save was skipped (no attach),
+        // second hit has captured_new=false, matched_explicit_pin=false, existing_disk_path=="" -> triggers retry save!
+        const std::vector<int32_t> retry_sys = text(772, 320);
+        std::vector<int32_t> r1 = retry_sys + text(773, 20);
+        c.ask(r1, 1, -1, 320, false);
+        bool cap1 = false, exp1 = true;
+        std::string d1;
+        check(c.kept.pin_auto_prefix(320, &cap1, &d1, &exp1) == Restored::ok && cap1 && !exp1 && d1.empty(),
+              "initial auto-prefix capture has captured_new=true and empty disk_path");
+        check(c.kept.auto_prefix_disk_paths().empty(), "unpersisted entry has no disk path yet");
+
+        // Simulate earlier disk save skipped: second hit still sees empty disk_path and matched_explicit_pin=false
+        std::vector<int32_t> r2 = retry_sys + text(774, 20);
+        c.ask(r2, 1, -1, 320, false);
+        bool cap2 = true, exp2 = true;
+        std::string d2;
+        check(c.kept.pin_auto_prefix(320, &cap2, &d2, &exp2) == Restored::ok && !cap2 && !exp2 && d2.empty(),
+              "second hit on unpersisted auto-prefix reports empty existing_disk_path for retry save");
+
+        // Once retry save succeeds and attaches path, third hit reports non-empty existing_disk_path
+        const fs::path f_retry = tmp_dir / "prefix-retry.bin";
+        write_prefix_file(c, 320, kBindsA, f_retry);
+        check(c.kept.attach_auto_prefix_disk_path(320, r2, f_retry.string()), "retry save attaches disk path");
+        bool cap3 = true, exp3 = true;
+        std::string d3;
+        check(c.kept.pin_auto_prefix(320, &cap3, &d3, &exp3) == Restored::ok && !cap3 && !exp3 && d3 == f_retry.string(),
+              "after retry save attaches path, subsequent hits skip rewrite and only touch mtime");
+    }
+}
+
+void async_shared_prefix_disk_writer() {
+    namespace fs = std::filesystem;
+    struct TestHasher {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        void update(const void* data, size_t n) {
+            const auto* p = static_cast<const uint8_t*>(data);
+            for (size_t i = 0; i < n; ++i) {
+                h ^= p[i];
+                h *= 0x100000001b3ULL;
+            }
+        }
+        uint64_t digest() const { return h; }
+    };
+    using Writer = strata::poly::SharedPrefixDiskWriterT<TestHasher>;
+
+    const fs::path tmp = fs::temp_directory_path() / "strata_async_prefix_writer_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    // 1. Spill::ReadPin keeps blob readable across release() until unpin_read().
+    {
+        auto s = std::make_shared<strata::poly::Spill>(4096);
+        uint8_t* p = s->data();
+        check(p != nullptr, "Spill::ReadPin: allocated");
+        for (size_t i = 0; i < 4096; ++i) p[i] = (uint8_t) ((i * 7 + 3) & 0xFF);
+        strata::poly::Spill::ReadPin pin(s);
+        check((bool) pin && pin.data() == p, "Spill::ReadPin: zero-copy heap pin");
+        s->release();
+        bool intact = true;
+        for (size_t i = 0; i < 4096; ++i)
+            if (pin.data()[i] != (uint8_t) ((i * 7 + 3) & 0xFF)) intact = false;
+        check(intact, "Spill::ReadPin: payload stays valid after release()");
+        pin.reset();
+    }
+
+    // 2. capture_prefix_snapshot() produces byte-identical files to save_prefix() via async writer,
+    //    returns non-blocking, deduplicates in-flight & saved (binds, hash), enforces bounded queue depth,
+    //    and cleanly drains pending jobs on RAII destruction.
+    {
+        Fake e;
+        CacheOptions o;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 64;
+        o.every = 128;
+        Conversations<Fake> kept(e, o);
+
+        auto make_prompt = [](int base, int n) {
+            std::vector<int32_t> ids((size_t) n);
+            for (int i = 0; i < n; ++i) ids[(size_t) i] = base + i;
+            return ids;
+        };
+        const auto p1 = make_prompt(100, 256);
+        const auto p2 = make_prompt(500, 256);
+        const auto p3 = make_prompt(900, 256);
+        const auto p4 = make_prompt(1300, 256);
+
+        auto feed = [&](const std::vector<int32_t>& ids, int64_t at) {
+            const int64_t n = (int64_t) ids.size();
+            const int64_t from = kept.resume(ids);
+            kept.prefix_at(at);
+            for (int64_t i = from; i < n;) {
+                const bool last = i == n - 1;
+                const int64_t m = last ? 1 : kept.until_checkpoint(i, n - 1 - i);
+                kept.before(i, last);
+                e.eval(ids.data() + i, m);
+                kept.read(ids.data() + i, m);
+                i += m;
+            }
+            kept.prompt_was(n);
+            bool cap_new = false;
+            check(kept.pin_auto_prefix(at, &cap_new) == strata::poly::Restored::ok, "async test: pin_auto_prefix");
+        };
+
+        // Feed p1 and capture both sync reference bytes and async zero-copy snapshot.
+        feed(p1, 192);
+        std::vector<uint8_t> sync_bytes;
+        const uint64_t binds = 0x1122334455667788ULL;
+        {
+            TestHasher h;
+            auto put = [&](const void* d, size_t n) {
+                const auto* b = static_cast<const uint8_t*>(d);
+                sync_bytes.insert(sync_bytes.end(), b, b + n);
+                h.update(d, n);
+                return true;
+            };
+            check(put(Writer::kMagic, sizeof(Writer::kMagic)) && put(&binds, sizeof(binds)), "sync hdr");
+            check(kept.save_prefix(192, 65536, put), "sync save_prefix");
+            const uint64_t dig = h.digest();
+            const auto* db = reinterpret_cast<const uint8_t*>(&dig);
+            sync_bytes.insert(sync_bytes.end(), db, db + sizeof(dig));
+        }
+
+        auto make_job = [&](uint64_t key_hash, const std::string& fname, int64_t at) -> Writer::Job {
+            Conversations<Fake>::PrefixDiskSnapshot snap;
+            check(kept.capture_prefix_snapshot(at, 65536, snap) && snap.valid(), "capture_prefix_snapshot");
+            check(!snap.row_slices.empty() && snap.copied_rows.empty(),
+                  "standard KV snapshot uses zero-copy Spill::ReadPin slices");
+            Writer::Job j;
+            j.key = {binds, key_hash};
+            j.at = at;
+            j.max_context = 4096;
+            j.piece_bytes = 65536;
+            j.free_floor_mib = 0;   // avoid host disk-free dependency in unit test
+            j.max_slots = 4;
+            j.dir = tmp;
+            j.fname = fname;
+            j.final_path = tmp / fname;
+            j.final_utf8 = j.final_path.string();
+            j.payload.head = {snap.head.row_bytes, snap.head.state_bytes, snap.head.tokens,
+                              snap.head.prompt,    snap.head.marks,       snap.head.piece_rows};
+            j.payload.body_bytes = snap.body_bytes;
+            j.payload.tokens = std::move(snap.tokens);
+            for (auto& m : snap.marks) j.payload.marks.push_back({m.pos, std::move(m.pin)});
+            for (auto& rs : snap.row_slices) j.payload.row_slices.push_back({std::move(rs.pin), rs.byte_offset, rs.byte_len});
+            j.payload.copied_rows = std::move(snap.copied_rows);
+            return j;
+        };
+
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool started_first = false;
+        bool release_first = false;
+        std::atomic<int> on_saved_calls{0};
+
+        {
+            Writer writer(/*max_pending=*/1, /*log=*/nullptr);
+
+            // Job 1 blocks inside worker hook so we can test non-blocking enqueue, in-flight dedup, and queue-full drop.
+            Writer::Job j1 = make_job(0x0000000000000001ULL, "prefix-0000000000000001.bin", 192);
+            j1.before_write_hook = [&] {
+                std::unique_lock<std::mutex> lk(gate_mu);
+                started_first = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lk, [&] { return release_first; });
+            };
+            j1.on_saved = [&](int64_t, const std::vector<int32_t>&, const std::string&) {
+                ++on_saved_calls;
+                return std::vector<fs::path>{};
+            };
+            const auto t_enq0 = std::chrono::steady_clock::now();
+            check(writer.enqueue(std::move(j1)) == Writer::EnqueueResult::queued, "async job 1 queued");
+            const double enq_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_enq0).count();
+            check(enq_ms < 50.0, "async enqueue returns immediately without blocking on disk");
+
+            // Wait until worker thread is actively holding job 1.
+            {
+                std::unique_lock<std::mutex> lk(gate_mu);
+                gate_cv.wait(lk, [&] { return started_first; });
+            }
+
+            // Duplicate of in-flight key 1 -> dedup_inflight!
+            Writer::Job j1_dup = make_job(0x0000000000000001ULL, "prefix-0000000000000001.bin", 192);
+            check(writer.enqueue(std::move(j1_dup)) == Writer::EnqueueResult::dedup_inflight,
+                  "in-flight duplicate key must be deduplicated");
+
+            // Queue depth = 1: job 2 fills the single pending slot; job 3 must drop cleanly (queue_full)!
+            feed(p2, 192);
+            Writer::Job j2 = make_job(0x0000000000000002ULL, "prefix-0000000000000002.bin", 192);
+            j2.on_saved = [&](int64_t, const std::vector<int32_t>&, const std::string&) {
+                ++on_saved_calls;
+                return std::vector<fs::path>{};
+            };
+            check(writer.enqueue(std::move(j2)) == Writer::EnqueueResult::queued, "job 2 fills bounded pending queue");
+
+            feed(p3, 192);
+            Writer::Job j3 = make_job(0x0000000000000003ULL, "prefix-0000000000000003.bin", 192);
+            check(writer.enqueue(std::move(j3)) == Writer::EnqueueResult::queue_full,
+                  "job 3 must be dropped when pending queue is full");
+
+            // Release worker and let RAII ~Writer() drain both job 1 and job 2 cleanly!
+            {
+                std::lock_guard<std::mutex> lk(gate_mu);
+                release_first = true;
+            }
+            gate_cv.notify_all();
+            writer.flush();
+
+            const auto st = writer.stats();
+            check(st.written == 2 && st.dedup_inflight == 1 && st.dropped_full == 1 && st.errors == 0,
+                  "writer stats match 2 written, 1 in-flight dedup, 1 queue-full drop");
+            check(on_saved_calls.load() == 2, "on_saved invoked for both written jobs");
+            const auto completed = writer.take_completed();
+            check(completed.size() == 2, "take_completed returns both written jobs for main-thread attach");
+            for (const auto& c : completed) kept.attach_auto_prefix_disk_path(c.at, c.tokens, c.path_utf8);
+            check(kept.auto_prefix_disk_paths().size() == 2, "main-thread attach recorded both disk paths");
+
+            // Already-saved key 1 -> dedup_saved!
+            feed(p1, 192);
+            Writer::Job j1_again = make_job(0x0000000000000001ULL, "prefix-0000000000000001.bin", 192);
+            check(writer.enqueue(std::move(j1_again)) == Writer::EnqueueResult::dedup_saved,
+                  "already-saved key on disk must be deduplicated without rewrite");
+
+            // Queue job 4 right before scope exit to prove ~Writer() drains pending job before returning.
+            feed(p4, 192);
+            Writer::Job j4 = make_job(0x0000000000000004ULL, "prefix-0000000000000004.bin", 192);
+            check(writer.enqueue(std::move(j4)) == Writer::EnqueueResult::queued, "job 4 queued before destruction");
+        }   // ~Writer() drains job 4 and joins cleanly
+
+        // Verify byte-for-byte identity of job 1 file against synchronous save_prefix() output,
+        // and verify job 4 completed during RAII destructor drain.
+        const fs::path f1 = tmp / "prefix-0000000000000001.bin";
+        const fs::path f4 = tmp / "prefix-0000000000000004.bin";
+        check(fs::exists(f1) && fs::exists(f4), "both job 1 and destructor-drained job 4 exist on disk");
+        std::ifstream in(f1, std::ios::binary);
+        std::vector<uint8_t> async_bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        check(async_bytes == sync_bytes, "async writer output is byte-for-byte identical to sync save_prefix()");
+    }
+
+    fs::remove_all(tmp, ec);
+}
+
 int main() {
     spill();
+    spill_read_pin_releases_heap();
+    persistent_shared_prefix();
+    async_shared_prefix_disk_writer();
     for (const int64_t f : {0, 6000, 700}) {   // 700: reads that start and end between checkpoints
         far = f;
         one_conversation();
@@ -1955,6 +2844,7 @@ int main() {
     checkpoint_dtype_bf16_and_peak_ram();
     park_checkpoints_compaction_and_rollback();
     conv_disk_spill_and_restore_cases();
+    pin_current_idempotent_and_resident_transitions();
     quits = 3;   // with reads given up, the places a prompt is taken up from are others: any order, any options
     for (const int64_t f : {6000, 700}) {
         far = f;

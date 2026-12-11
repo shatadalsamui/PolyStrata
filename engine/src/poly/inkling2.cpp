@@ -3826,11 +3826,16 @@ void Inkling2::on_end_capture() {
 }
 
 void Inkling2::on_graph_launch() {
-    for (auto& p : basinkvs_) {
-        if (p) {
-            p->join_all_pending(st_);
-            p->mark_device_state_dirty();
+    if (step_launch_seqs_ && step_launch_n_ > 0) {
+        for (int i = 0; i < step_launch_n_; ++i) {
+            if (BasinKvPool* p = basinkv_of(step_launch_seqs_[i])) {
+                p->join_all_pending(st_);
+                p->mark_device_state_dirty();
+            }
         }
+    } else if (BasinKvPool* p = basinkv_cur()) {
+        p->join_all_pending(st_);
+        p->mark_device_state_dirty();
     }
 }
 
@@ -3930,7 +3935,8 @@ bool Inkling2::route_card(int il, int n, int32_t* ids, float* w) {
     const Block& B = blocks_[(size_t) il];
     const float* bias = B.probs_b_dev.p ? fp(B.probs_b_dev) : nullptr;
     // a few tokens (moe_card()) with --cache-bias pick by slots_moved()'s bias; a prompt batch as before
-    if (cache_b_ && n < kStageRows) bias = cache_b_ + (size_t) il * n_expert_;
+    const bool is_batched = il >= 0 && (size_t) il < layers_.size() && batched(layers_[(size_t) il], n);
+    if (cache_b_ && !is_batched && n < kStageRows) bias = cache_b_ + (size_t) il * n_expert_;
     route_rows_card(n, 1, 1.f, bias, nullptr, true, w_scale_, ids, w);
     return true;
 }

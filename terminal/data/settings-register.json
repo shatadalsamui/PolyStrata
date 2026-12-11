@@ -2008,7 +2008,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5969,
+     "line": 6655,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -2024,10 +2024,10 @@
    "doc_mentions": [
     "docs/MAC.md:592"
    ],
-   "first_commit": "9cd37dda0b",
+   "first_commit": "b7dd50454a",
    "first_date": "2026-12-10",
    "since": null,
-   "last_commit": "9cd37dda0b",
+   "last_commit": "b7dd50454a",
    "last_date": "2026-12-10",
    "status": "opt-in",
    "owner": "",
@@ -2127,7 +2127,7 @@
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 548,
+     "line": 609,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -2603,7 +2603,7 @@
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 3395,
+     "line": 3958,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -2630,8 +2630,8 @@
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
    "since": null,
-   "last_commit": "4106d1a7c1",
-   "last_date": "2026-12-01",
+   "last_commit": "06b531c67c",
+   "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "program",
    "note": "[auto] documented for users (docs/BATCHING.md:25)",
@@ -2701,6 +2701,72 @@
    "status": "opt-in",
    "owner": "core/mtp",
    "note": "PR #6547: fused multi-slot batched MTP drafting",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BATCH_MTP_MAX_SEQS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 3967,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "06b531c67c",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "06b531c67c",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "opt-in (poly): max active sequences for --batch-mtp auto (default 2); same as --batch-mtp-max-seqs.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BATCH_MTP_MIN_HIT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 3976,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "06b531c67c",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "06b531c67c",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "opt-in (poly): minimum decode GPU cache hit ratio for --batch-mtp auto (default 0.60); same as --batch-mtp-min-hit.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -3303,7 +3369,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 6008,
+     "line": 6694,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -4179,7 +4245,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 6097,
+     "line": 6790,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5545,13 +5611,13 @@
    "reads": [
     {
      "file": "engine/src/poly/logits_dump.cpp",
-     "line": 328,
+     "line": 340,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 3428,
+     "line": 4389,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7685,6 +7751,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DRAFT_CACHE_BOOST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 3993,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "06b531c67c",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "06b531c67c",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "opt-in (poly): expert cache priority multiplier for draft layer (default 1.0); same as --draft-cache-boost.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DRAFT_COSTS_LEARN",
    "backends": [
     "cuda-hip"
@@ -8923,7 +9022,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/M4_QUICK_BENCH.md:46"
+   ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
    "since": null,
@@ -9529,13 +9630,13 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen35.cpp",
-     "line": 483,
+     "line": 517,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1560,
+     "line": 1742,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9575,13 +9676,13 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen35.cpp",
-     "line": 494,
+     "line": 528,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1564,
+     "line": 1746,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10220,7 +10321,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5788,
+     "line": 6463,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10231,7 +10332,7 @@
    "engine_sets": [
     {
      "file": "engine/src/poly/logits_dump.cpp",
-     "line": 300
+     "line": 310
     }
    ],
    "engine_defaults": [],
@@ -11363,7 +11464,7 @@
    "reads": [
     {
      "file": "engine/src/poly/kernels.cu",
-     "line": 5749,
+     "line": 6036,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -12705,25 +12806,25 @@
    "reads": [
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 3828,
+     "line": 4003,
      "backend": "cuda-hip",
      "fn": "cap_env"
     },
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 3904,
+     "line": 4079,
      "backend": "cuda-hip",
      "fn": "cap_env"
     },
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 4000,
+     "line": 4175,
      "backend": "cuda-hip",
      "fn": "cap_env"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5794,
+     "line": 6469,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12734,7 +12835,7 @@
    "engine_sets": [
     {
      "file": "engine/src/poly/logits_dump.cpp",
-     "line": 326
+     "line": 338
     }
    ],
    "engine_defaults": [],
@@ -12750,8 +12851,8 @@
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
    "since": null,
-   "last_commit": "db35f27332",
-   "last_date": "2026-12-10",
+   "last_commit": "06b531c67c",
+   "last_date": "2026-12-11",
    "status": "research",
    "owner": "poly",
    "note": "test knob: cache holds exactly the first N experts, implies freeze, no swaps",
@@ -12766,7 +12867,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5560,
+     "line": 6180,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12799,7 +12900,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5567,
+     "line": 6187,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12832,7 +12933,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5553,
+     "line": 6173,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -15602,7 +15703,7 @@
    "reads": [
     {
      "file": "engine/src/poly/kernels.cu",
-     "line": 5494,
+     "line": 5781,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15824,13 +15925,13 @@
    "reads": [
     {
      "file": "engine/src/poly/kernels.cu",
-     "line": 4545,
+     "line": 4832,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/kernels.cu",
-     "line": 4554,
+     "line": 4841,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -15910,13 +16011,13 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen35.cpp",
-     "line": 507,
+     "line": 541,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/kernels.cu",
-     "line": 4629,
+     "line": 4916,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -20330,13 +20431,13 @@
    "reads": [
     {
      "file": "engine/src/poly/kernels.cu",
-     "line": 5188,
+     "line": 5475,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/kernels.cu",
-     "line": 5270,
+     "line": 5557,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -20423,13 +20524,13 @@
    "reads": [
     {
      "file": "engine/src/poly/kernels.cu",
-     "line": 5200,
+     "line": 5487,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/kernels.cu",
-     "line": 5282,
+     "line": 5569,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21815,7 +21916,7 @@
    "reads": [
     {
      "file": "engine/metal/src/gpu/runtime.cpp",
-     "line": 1186,
+     "line": 1190,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -21989,7 +22090,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 9999,
+     "line": 10998,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22022,7 +22123,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 9987,
+     "line": 10986,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22055,13 +22156,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 9976,
+     "line": 10975,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 10005,
+     "line": 11004,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22184,6 +22285,150 @@
    "status": "research",
    "owner": "metal/engine",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DEDUP_256",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 5328,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 10868,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 315,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8facef7e16",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "d8b88499d1",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in 256-slot Metal GPU expert deduplication table (0/unset=64 slots, 1=256 slots).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DF2_FUSE_NEXT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 148,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d57c203b31",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "d57c203b31",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal fused post-window DFlash2 context commit and next-draft launch (off by default, =1 enables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DF2_MMA",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/dflash2_poly.cpp",
+     "line": 800,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8facef7e16",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "8facef7e16",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal DFlash2 Q8_0 simdgroup MMA GEMM kernels (off by default, =1 enables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DF2_ZERO_BLIT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 1025,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d57c203b31",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "d57c203b31",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal UMA zero-blit DFlash2 draft/verify handoff skipping explicit host-device copies (off by default, =1 enables).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -22386,7 +22631,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/basic.cpp",
-     "line": 152,
+     "line": 166,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22408,6 +22653,39 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Vectorized 4-row/TG poly_gemv_v4 kernel on Metal (=0 disables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_FAST_MATH",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/repack.cpp",
+     "line": 98,
+     "backend": "metal",
+     "fn": "env_is_one"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d8b88499d1",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "d8b88499d1",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in selective MTL::MathModeFast compilation for parity-verified Metal linear GEMV/MMVQ kernels (off by default, =1 enables).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -22441,6 +22719,39 @@
    "status": "rollback",
    "owner": "poly/metal",
    "note": "Rollback switch for 16KB simdgroup_matrix D=256 flash attention on Metal (engine/metal/src/poly/attention.cpp:191); default on, =0 falls back to poly_flash_g_256_1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_FULL_SNAPS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 1069,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8facef7e16",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "8facef7e16",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal Qwen4 full recurrent snapshots across Drafter verify window (off by default, =1 enables).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -22486,6 +22797,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_FUSED_EPILOGUE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 1165,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d8b88499d1",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "d8b88499d1",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal fused Qwen4 MoE epilogue (q4_router_plus_shgate + deferred q4_moe_combine_gr_write; off by default, =1 enables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_FUSED_GU_SITU",
    "backends": [
     "metal"
@@ -22493,19 +22837,19 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 9892,
+     "line": 10891,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 854,
+     "line": 1027,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 854,
+     "line": 1027,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22538,7 +22882,7 @@
    "reads": [
     {
      "file": "engine/src/poly/inkling2.cpp",
-     "line": 3851,
+     "line": 3856,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22637,7 +22981,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 195,
+     "line": 196,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22729,6 +23073,105 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GPU_EMBED",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 16627,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d57c203b31",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "d57c203b31",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal zero-copy GPU token embedding gather directly from mmap weight buffer (off by default, =1 enables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_GPU_PLE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 123,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d57c203b31",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "d57c203b31",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal zero-copy GPU per-layer embedding (PLE) gather/dequant directly from mmap weight buffer (off by default, =1 enables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_GR_FUSED",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 1149,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "efea852afe",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "efea852afe",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in fused 2-kernel Metal Qwen4 Gated Residual read kernel (off by default, =1 enables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GYRO_TILES",
    "backends": [
     "metal"
@@ -22816,7 +23259,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 2204,
+     "line": 2313,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22849,7 +23292,7 @@
    "reads": [
     {
      "file": "engine/metal/src/gpu/runtime.cpp",
-     "line": 1573,
+     "line": 1579,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22949,6 +23392,42 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_IQ3S_K1",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 559,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/M4_QUICK_BENCH.md:47",
+    "docs/M4_QUICK_BENCH.md:48"
+   ],
+   "first_commit": "efea852afe",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "efea852afe",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal k1/k1g/gu_swiglu_q8 MoE kernels for IQ3_S and IQ2_XXS (off by default, =1 enables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_K09",
    "backends": [
     "metal"
@@ -22956,7 +23435,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 97,
+     "line": 98,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22989,7 +23468,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 64,
+     "line": 65,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23022,7 +23501,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 66,
+     "line": 67,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23055,7 +23534,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 65,
+     "line": 66,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23379,6 +23858,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_LIN_MIXED",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 2588,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8facef7e16",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "8facef7e16",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal Qwen4 multi-matrix QKV/indexer lin_mixed dispatch (off by default, =1 enables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_LOGPOS",
    "backends": [
     "metal"
@@ -23408,6 +23920,69 @@
    "status": "research",
    "owner": "metal/engine",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_M5_DECODE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 307,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/poly/basic.cpp",
+     "line": 138,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/poly/basic.cpp",
+     "line": 274,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/poly/basic.cpp",
+     "line": 474,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/poly/basic.cpp",
+     "line": 487,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 908,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8facef7e16",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "8facef7e16",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal M5 Ultra decode fast kernels (q8_0_fast1, mma256_32, k4r4/k4r8, fast_r8_4, IQ k1s/k1gs, gemv_v4_sg, route_256, likeliest_v4, shexp_gate_mul_v4; off by default, =1 enables).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23485,13 +24060,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 240,
+     "line": 241,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 240,
+     "line": 241,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23524,13 +24099,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 888,
+     "line": 1061,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 888,
+     "line": 1061,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23563,7 +24138,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 225,
+     "line": 226,
      "backend": "metal",
      "fn": "read_env_mm_tile"
     }
@@ -23596,7 +24171,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 233,
+     "line": 234,
      "backend": "metal",
      "fn": "read_env_mm_tile"
     }
@@ -23629,7 +24204,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 229,
+     "line": 230,
      "backend": "metal",
      "fn": "read_env_mm_tile"
     }
@@ -23651,6 +24226,72 @@
    "status": "research",
    "owner": "metal/poly",
    "note": "Override Metal poly_mm tile variant for 17..32-row prefill batches.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MOE_MPP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/repack.cpp",
+     "line": 108,
+     "backend": "metal",
+     "fn": "env_is_one"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d8b88499d1",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "d8b88499d1",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal MoE MPP path guard checked by STRATA_METAL_PLANAR_Q8 mutual-exclusion validation (off by default).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MPP_VERIFY",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/repack.cpp",
+     "line": 107,
+     "backend": "metal",
+     "fn": "env_is_one"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d8b88499d1",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "d8b88499d1",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal MPP verify path guard checked by STRATA_METAL_PLANAR_Q8 mutual-exclusion validation (off by default).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23694,6 +24335,12 @@
    ],
    "reads": [
     {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 131,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/metal/src/engine/window.cpp",
      "line": 2623,
      "backend": "metal",
@@ -23701,7 +24348,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": null,
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -23714,11 +24361,44 @@
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
    "since": null,
-   "last_commit": "4106d1a7c1",
-   "last_date": "2026-12-01",
+   "last_commit": "d57c203b31",
+   "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "metal/engine",
    "note": "[auto] documented for users (docs/MAC.md:260)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MTP_CHAIN_K",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 139,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d57c203b31",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "d57c203b31",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in cap on the number of GPU-chained Qwen4 MTP draft steps when STRATA_METAL_MTP_CHAIN=1 (unset/0 uses default chain length).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23844,6 +24524,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_MUL_AT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 6428,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "efea852afe",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "efea852afe",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal Mmq::mul_at cached-expert tile collapse across non-contiguous expert slots (off by default, =1 enables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_NFCHECK",
    "backends": [
     "metal"
@@ -23884,7 +24597,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 46,
+     "line": 47,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23906,6 +24619,39 @@
    "status": "research",
    "owner": "metal/poly",
    "note": "Minimum output rows for NR=4 Metal MV/k0/k9 kernels on Apple9.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_PARALLEL_WAVES",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 1157,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d8b88499d1",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "d8b88499d1",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal ParallelScope concurrent decode waves in Qwen4 GDN, attention, KV store, and MoE (off by default, =1 enables).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23949,6 +24695,39 @@
    "note": "Retired in 0.2.13 (cleanup 4.5, batch A): code removed, the setting is no longer read. Evidence: [checked] Opt-in partial commit in gdn_step: 0.3-0.8% slower at --spec 2 on the M5 Max (metal/src/engine/window.cpp:434-438 comment); docs/MAC.md:262 lists it as 'measured no faster'. Off by default; not set by launch code. (An earlier automatic pass called it a default-on rollback; the code at window.cpp:438 reads it as =1 only.)",
    "retire_after": "",
    "retired_in": "0.2.13"
+  },
+  {
+   "name": "STRATA_METAL_PLANAR_Q8",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/repack.cpp",
+     "line": 93,
+     "backend": "metal",
+     "fn": "env_is_one"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d8b88499d1",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "d8b88499d1",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in load-time in-place 128-bit aligned Planar Q8_0 repack and dispatch for eligible dense Metal weights (off by default, =1 enables).",
+   "retire_after": "",
+   "retired_in": ""
   },
   {
    "name": "STRATA_METAL_POLY_GDN_TB",
@@ -24102,7 +24881,7 @@
     },
     {
      "file": "engine/metal/src/gpu/runtime.cpp",
-     "line": 301,
+     "line": 302,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -24188,7 +24967,7 @@
    "reads": [
     {
      "file": "engine/metal/src/gpu/runtime.cpp",
-     "line": 405,
+     "line": 408,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -24521,6 +25300,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_Q568_K1",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 327,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8facef7e16",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "8facef7e16",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal k1/k1g/gu_swiglu_q8 MoE kernels for Q5_K, Q6_K, and Q8_0 (0/unset=off, 1=all, 2/selective=selective).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_READ_SPLIT",
    "backends": [
     "metal"
@@ -24668,20 +25480,25 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 11520,
+     "line": 12754,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": "0",
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "a4fc612c98",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "a4fc612c98",
+   "last_date": "2026-12-10",
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Opt-in long-prefill M4+ (FEAT_SME) cold-only auto-SME offload in strata-poly (n >= 64, including ahead; excludes VRAM-hot and L.ahead experts, caps disk-only reads). Default off.",
@@ -24735,23 +25552,61 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5814,
+     "line": 6364,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
-   "parse": "int",
-   "default_state": "4",
-   "code_default": "4",
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "a4fc612c98",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "a4fc612c98",
+   "last_date": "2026-12-10",
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Opt-in worker thread count (1..16, default 4) for Metal cold-expert staging I/O in strata-poly.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_STAGE_RING",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 6426,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "efea852afe",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "efea852afe",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal UMA ping-pong expert staging ring (off by default, =1 enables).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24763,20 +25618,25 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5813,
+     "line": 6363,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": "0",
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "a4fc612c98",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "a4fc612c98",
+   "last_date": "2026-12-10",
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Opt-in ascending expert_id + tensor-phase major (gate -> up -> down) staging I/O order on Metal in strata-poly (bit-identical staged buffer). Default off.",
@@ -25051,25 +25911,30 @@
   {
    "name": "STRATA_METAL_SWAP_ADAPTIVE",
    "backends": [
-    "metal"
+    "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5662,
-     "backend": "metal",
+     "line": 6358,
+     "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
-   "code_default": "0",
+   "default_state": null,
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
+   "first_commit": "54f52fc5c9",
+   "first_date": "2026-12-10",
+   "since": null,
+   "last_commit": "54f52fc5c9",
+   "last_date": "2026-12-10",
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Opt-in adaptive follow() expert swap burst throttling by available host RAM (--swap-adaptive). Default off.",
@@ -25131,7 +25996,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 14881,
+     "line": 17064,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25164,7 +26029,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5677,
+     "line": 6331,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -27623,6 +28488,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_NEON_DOT_ROWS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/quant/arm/dot_neon.cpp",
+     "line": 705,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/M4_QUICK_BENCH.md:46"
+   ],
+   "first_commit": "93616d8a43",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "93616d8a43",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "quant",
+   "note": "1 enables bit-exact ARM64 NEON dotprod multi-row IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S dot_rows kernels in dot_neon.cpp; off by default",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_NIB_GU_PROTO",
    "backends": [
     "cuda-hip"
@@ -28678,6 +29578,12 @@
      "line": 325,
      "backend": "cuda-hip",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/conversations_test.cpp",
+     "line": 1988,
+     "backend": "cuda-hip",
+     "fn": "getenv"
     }
    ],
    "parse": "int",
@@ -28695,8 +29601,8 @@
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
    "since": null,
-   "last_commit": "3e4cfecec2",
-   "last_date": "2026-12-10",
+   "last_commit": "441b5c7399",
+   "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "poly",
    "note": "[reviewed] non-zero: parked conversations' blobs stay on the heap instead of temporary files; parking still works, RAM use grows (engine/src/poly/spill.cpp:204, docs/GLM.md:284)",
@@ -28924,7 +29830,7 @@
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 419,
+     "line": 423,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -35731,7 +36637,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 399,
+     "line": 460,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36049,7 +36955,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 11213,
+     "line": 12499,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -36082,7 +36988,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5724,
+     "line": 6395,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36149,25 +37055,25 @@
    "reads": [
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 4045,
+     "line": 4220,
      "backend": "cuda-hip",
      "fn": "nopool_env"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 6791,
+     "line": 7523,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 6815,
+     "line": 7547,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 10023,
+     "line": 11022,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36203,7 +37109,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5715,
+     "line": 6386,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36248,7 +37154,7 @@
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 3380,
+     "line": 3763,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36290,7 +37196,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 11152,
+     "line": 12438,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -36304,7 +37210,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BACKENDS.md:2256"
+    "docs/BACKENDS.md:2276"
    ],
    "first_commit": "4106d1a7c1",
    "first_date": "2026-12-01",
@@ -36325,7 +37231,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 883,
+     "line": 895,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36382,6 +37288,39 @@
    "status": "rollback",
    "owner": "poly",
    "note": "0: roll back 8-token AVX2 / AVX-VNNI IQ CPU expert dot kernels for m>=5 tiles across IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_XS (default ON when AVX2/VNNI available; measured +9.5% DFlash2 on RTX 5060 8 GB, 0-ULP parity; engine/src/poly/cpu_experts.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_DECODE_SHARE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 72,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "af04fea832",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "af04fea832",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "",
+   "note": "",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36565,13 +37504,13 @@
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 882,
+     "line": 943,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/dflash2_poly.cpp",
-     "line": 1319,
+     "line": 1453,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -36604,7 +37543,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 935,
+     "line": 995,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36906,7 +37845,7 @@
     },
     {
      "file": "engine/metal/src/poly/dflash2_poly.cpp",
-     "line": 1309,
+     "line": 1443,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -36948,7 +37887,7 @@
     },
     {
      "file": "engine/metal/src/poly/dflash2_poly.cpp",
-     "line": 1412,
+     "line": 1547,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -36981,13 +37920,13 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 694,
+     "line": 755,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 912,
+     "line": 973,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37023,13 +37962,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5657,
+     "line": 6296,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 6852,
+     "line": 7584,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37097,7 +38036,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 14713,
+     "line": 16598,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37114,8 +38053,8 @@
    "first_commit": "6acc9b4dad",
    "first_date": "2026-12-08",
    "since": null,
-   "last_commit": "6acc9b4dad",
-   "last_date": "2026-12-08",
+   "last_commit": "d57c203b31",
+   "last_date": "2026-12-11",
    "status": "rollback",
    "owner": "poly",
    "note": "0: roll back single whole-model CUDA graph for full-VRAM (all_cached()) n=1 decode on CUDA (default ON on CUDA when all_cached(), opt-in =1 on HIP; measured +8.2% AR on RTX 4090 D, bit-exact; engine/src/poly/engine.cpp)",
@@ -37255,6 +38194,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_HYBRID_DF2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 16618,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d57c203b31",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "d57c203b31",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in Hybrid DFlash2 speculative mode: solo seq-0 uses DFlash2 block verify while concurrent batch >=2 falls back to MTP/batch decode (off by default, =1 enables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_LM_HEAD_SM120",
    "backends": [
     "cuda"
@@ -37295,19 +38267,19 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 3653,
+     "line": 4051,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 6190,
+     "line": 6894,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 10885,
+     "line": 12171,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -37321,8 +38293,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BACKENDS.md:2230",
-    "docs/BACKENDS.md:2231",
+    "docs/BACKENDS.md:2250",
+    "docs/BACKENDS.md:2251",
     "docs/models/qwen4.md:303"
    ],
    "first_commit": "4106d1a7c1",
@@ -37344,7 +38316,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 10934,
+     "line": 12220,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -37369,6 +38341,39 @@
    "status": "rollback",
    "owner": "poly",
    "note": "0 leaves the cached experts that a prompt's buffers send out of the cache without a pinned copy, as before build_mirror() gave them one (Engine::build_mirror()); on, a prompt stages them by the card's copy, not a host copy from the mapped file, for about the RAM the prompt takes VRAM",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_MIXED_BATCH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 54,
+     "backend": "cuda-hip",
+     "fn": "env_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "af04fea832",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "af04fea832",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "",
+   "note": "",
    "retire_after": "",
    "retired_in": ""
   },
@@ -37479,7 +38484,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5746,
+     "line": 6417,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37512,7 +38517,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5699,
+     "line": 6353,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37547,7 +38552,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 14725,
+     "line": 16610,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37569,6 +38574,105 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Opt-in (default off) prefill speedup: raises default prompt_batch to 2048 on >=20 GiB GPUs and allows Windows pinned expert mirror without subtracting OS file cache (engine/src/poly/engine.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_PREFILL_MAX_CHUNK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 65,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "af04fea832",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "af04fea832",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_PREFILL_MIN_CHUNK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 60,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "af04fea832",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "af04fea832",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_PREFILL_SLICE_MS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 55,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "af04fea832",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "af04fea832",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "",
+   "note": "",
    "retire_after": "",
    "retired_in": ""
   },
@@ -37619,13 +38723,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 12524,
+     "line": 14211,
      "backend": "cuda-hip",
      "fn": "env_every"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 12661,
+     "line": 14352,
      "backend": "cuda-hip",
      "fn": "env_every"
     }
@@ -37658,7 +38762,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 12524,
+     "line": 14211,
      "backend": "cuda-hip",
      "fn": "env_every"
     }
@@ -37691,12 +38795,12 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 11429,
+     "line": 12754,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -37708,7 +38812,7 @@
    "first_commit": "efeaea8194",
    "first_date": "2026-12-10",
    "since": null,
-   "last_commit": "efeaea8194",
+   "last_commit": "a4fc612c98",
    "last_date": "2026-12-10",
    "status": "research",
    "owner": "metal/poly",
@@ -37724,12 +38828,12 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 11427,
+     "line": 12753,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
-   "parse": "int",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -37741,7 +38845,7 @@
    "first_commit": "efeaea8194",
    "first_date": "2026-12-10",
    "since": null,
-   "last_commit": "efeaea8194",
+   "last_commit": "a4fc612c98",
    "last_date": "2026-12-10",
    "status": "opt-in",
    "owner": "metal/poly",
@@ -37757,12 +38861,12 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 11409,
+     "line": 12752,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -37774,7 +38878,7 @@
    "first_commit": "efeaea8194",
    "first_date": "2026-12-10",
    "since": null,
-   "last_commit": "efeaea8194",
+   "last_commit": "a4fc612c98",
    "last_date": "2026-12-10",
    "status": "opt-in",
    "owner": "metal/poly",
@@ -37790,12 +38894,12 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 11411,
+     "line": 12753,
      "backend": "metal",
      "fn": "getenv"
     }
    ],
-   "parse": "float",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -37807,7 +38911,7 @@
    "first_commit": "efeaea8194",
    "first_date": "2026-12-10",
    "since": null,
-   "last_commit": "efeaea8194",
+   "last_commit": "a4fc612c98",
    "last_date": "2026-12-10",
    "status": "opt-in",
    "owner": "metal/poly",
@@ -37823,7 +38927,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5762,
+     "line": 6437,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37859,7 +38963,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 6911,
+     "line": 7647,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37898,7 +39002,7 @@
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5704,
+     "line": 6375,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37931,7 +39035,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5701,
+     "line": 6355,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37966,7 +39070,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 12717,
+     "line": 14408,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37999,13 +39103,13 @@
    "reads": [
     {
      "file": "engine/src/poly/poly_regression_test.cpp",
-     "line": 3749,
+     "line": 3924,
      "backend": "cuda-hip",
      "fn": "env_h"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 14144,
+     "line": 16005,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38038,7 +39142,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 12720,
+     "line": 14411,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38071,7 +39175,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5599,
+     "line": 6238,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -38106,13 +39210,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5734,
+     "line": 6405,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 3106,
+     "line": 3939,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -38145,7 +39249,7 @@
    "reads": [
     {
      "file": "engine/src/poly/kernels.cu",
-     "line": 3648,
+     "line": 3838,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -38470,6 +39574,39 @@
    "status": "research",
    "owner": "kernels/cpu",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POOL_UNCACHED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 6194,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "5e402e5952",
+   "first_date": "2026-12-11",
+   "since": null,
+   "last_commit": "5e402e5952",
+   "last_date": "2026-12-11",
+   "status": "opt-in",
+   "owner": "",
+   "note": "Opt-in cold-expert LRU pool read with F_NOCACHE (macOS) / O_DIRECT (Linux); same as --pool-uncached",
    "retire_after": "",
    "retired_in": ""
   },
@@ -44636,7 +45773,7 @@
    "reads": [
     {
      "file": "engine/src/quant/dispatch.cpp",
-     "line": 91,
+     "line": 94,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -44704,7 +45841,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 526,
+     "line": 587,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -44737,13 +45874,13 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 692,
+     "line": 753,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 793,
+     "line": 854,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -44782,7 +45919,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 683,
+     "line": 744,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -44817,7 +45954,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 679,
+     "line": 740,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -44852,7 +45989,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 541,
+     "line": 602,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -44887,7 +46024,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 417,
+     "line": 478,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -46369,13 +47506,13 @@
     },
     {
      "file": "engine/src/poly/logits_dump.cpp",
-     "line": 327,
+     "line": 339,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 3427,
+     "line": 4388,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48025,13 +49162,13 @@
     },
     {
      "file": "engine/src/poly/logits_dump.cpp",
-     "line": 205,
+     "line": 211,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 3097,
+     "line": 3930,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -48042,15 +49179,15 @@
    "engine_sets": [
     {
      "file": "engine/src/poly/logits_dump.cpp",
-     "line": 205
+     "line": 211
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 3099
+     "line": 3932
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 3101
+     "line": 3934
     }
    ],
    "engine_defaults": [],
@@ -48950,7 +50087,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 3396,
+     "line": 3985,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48964,11 +50101,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "9cd37dda0b",
+   "first_commit": "b7dd50454a",
    "first_date": "2026-12-10",
    "since": null,
-   "last_commit": "9cd37dda0b",
-   "last_date": "2026-12-10",
+   "last_commit": "06b531c67c",
+   "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "",
    "note": "Opt-in Apple Silicon partial-cache decode/snapshot setting",
@@ -53189,7 +54326,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5574,
+     "line": 6201,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -53202,15 +54339,17 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/BACKENDS.md:1963"
+   ],
    "first_commit": "1156c6b614",
    "first_date": "2026-12-10",
    "since": null,
-   "last_commit": "1156c6b614",
-   "last_date": "2026-12-10",
+   "last_commit": "bf972af36a",
+   "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "poly",
-   "note": "Opt-in (--tail-renorm, default off): renormalize remaining kept experts' weights after pruning to preserve original routing energy (Metal poly_route and host moe()/moe_defer()).",
+   "note": "Opt-in (--tail-renorm, default off): renormalize the surviving experts' weights after --skip-weight / --tail-skip / --route-top / cold-miss pruning so a token's pre-scale routing weight sum is kept. Covers Metal poly_route and doorbell, host moe()/moe_defer(), and the CUDA/HIP doorbell (bell_ring / bell_ring_defer); --no-tail-renorm turns it off.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54825,12 +55964,12 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 3122,
+     "line": 3955,
      "backend": "cuda-hip",
      "fn": "env_flag_truthy"
     }
    ],
-   "parse": "string",
+   "parse": "flag",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -56623,7 +57762,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 1457,
+     "line": 1477,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56659,7 +57798,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 2018,
+     "line": 2038,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56692,7 +57831,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 1921,
+     "line": 1941,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56831,7 +57970,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5707,
+     "line": 6378,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
