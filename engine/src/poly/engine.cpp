@@ -3670,6 +3670,31 @@ void Engine::demote_kv(bool force) {
 
 bool Engine::promote_kv() {
     if (!kv_staged_ || !kv_demoted_) return false;
+    // Room first: the expert cache holds the pieces the prompt's buffers map, so a promotion beside them can leave no VRAM
+    // for those buffers and stop the run at the prompt.  When the whole cache does not fit with the buffers, the cache
+    // stays cut and the prompt is read through the ring.
+    size_t more = 0;
+    if (!kv_.empty()) {
+        const int64_t rows = kv_rows_for(pos_);
+        for (const Kv& k : kv_) {
+            const size_t rows_bytes = (size_t) ((rows + k.per - 1) / k.per) * k.bytes;
+            const size_t want = std::min(up_to(rows_bytes, pool_on_ ? pg_ : grain_), k.reserved);
+            if (want > k.mapped) more += want - k.mapped;
+        }
+    }
+    size_t keep = prompt_lends_ ? prompt_bytes_ : 0;
+    if (work_lent_) keep += work_bytes_;
+    if (more > 0 && keep > 0) {
+        size_t free_b = 0, total_b = 0;
+        ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        if (pool_on_) free_b = vpool_bytes();
+        if (free_b < more + keep) {
+            std::fprintf(stderr, "strata-poly: the attention cache stays cut: the whole cache needs %zu MiB and the prompt's "
+                                 "buffers %zu MiB, the card has %zu MiB\n",
+                         more >> 20, keep >> 20, free_b >> 20);
+            return false;
+        }
+    }
     const auto t0 = std::chrono::steady_clock::now();
     ck(cudaDeviceSynchronize(), "promoting the attention cache");
     const int was_resident = opt_.kv_resident, was_cache = opt_.kv_block_cache;
@@ -3686,7 +3711,14 @@ bool Engine::promote_kv() {
         opt_.kv_block_cache = was_cache;
         kv_demoted_ = true;
         kv_layout_changed();
-        std::fprintf(stderr, "strata-poly: %s; the attention cache stays cut\n", e.what());
+        // The rows the mapping had grown into came out of the expert cache, which is now near empty: give it the VRAM back
+        // before the prompt is read and its answer decoded on the cut cache with no expert in VRAM (a third of the speed).
+        // take_prompt() takes what the prompt's buffers need from it again (its own retry).
+        for (Engine* en = this; en; en = en->next_.get()) en->vram_limiter_.reset();
+        mind_vram();
+        for (Engine* en = this; en; en = en->next_.get()) en->grow_from_pool();
+        std::fprintf(stderr, "strata-poly: %s; the attention cache stays cut, the expert cache %d experts\n", e.what(),
+                     cached_experts());
         return false;
     }
     kv_promoting_ = false;
@@ -6404,6 +6436,7 @@ bool Engine::mind_card_vram(bool allow_grow) {
                 gained -= take;
             }
         };
+        (void) credit_loans;
         if (released > 0 || need_arena > 0) {
             std::fprintf(stderr,
                          "strata-poly: VRAM pressure guard: dxgi=%llu/%llu MiB %s=%llu MiB -> "
@@ -6624,7 +6657,25 @@ void Engine::take_prompt(int need_rows) {
     const size_t prev_prompt = prompt_map_.mapped;
     const size_t prev_work = work_map_.mapped;
     if (need_prompt) {
-        vmm_map(prompt_map_, want_bytes, SIZE_MAX, "a prompt's buffers");
+        try {
+            vmm_map(prompt_map_, want_bytes, SIZE_MAX, "a prompt's buffers");
+        } catch (const std::runtime_error&) {
+            // The expert cache took the VRAM that maps the whole attention cache (promote_kv() ran before this prompt and
+            // left the pieces the prompt buffers need in the cache): cut the cache again, its rows stay in the pinned RAM,
+            // and map the buffers once more with the room the cut gives back.
+            if (!kv_staged_ || kv_demoted_) throw;
+            demote_kv(true);
+            size_t free_now = 0, total_now = 0;
+            ck(cudaMemGetInfo(&free_now, &total_now), "cudaMemGetInfo");
+            if (pool_on_) free_now = vpool_bytes();
+            if (!pool_on_ && free_now < want + quarter) {
+                const size_t had_now = arena_.mapped;
+                shrink_cache(want + quarter - free_now);
+                held_is_budget();
+                prompt_cut_ += had_now - arena_.mapped;
+            }
+            vmm_map(prompt_map_, want_bytes, SIZE_MAX, "a prompt's buffers");
+        }
         prompt_lent_ = false;
     }
     if (prompt_lends_ && prompt_cap_rows_ != want_rows) layout_prompt_buffers(want_rows, true);
@@ -6780,6 +6831,7 @@ void Engine::end_read() {
     full_graph_synced_ = false;
     OnCard here(device_, split_);
     on_end_read();
+    const bool had_lent_maps = !lent_maps_.empty();
     lend_give();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (dense_tc_ && dense_tc_->has_scratch()) {
@@ -6859,6 +6911,11 @@ void Engine::end_read() {
         } else if (exp_ && unmapped_any) {
             held_is_budget();
         }
+        if (exp_ && !all_cached() && !freeze_experts_ && minds_ > 0 &&
+            (kv_demoted_ || unmapped_any || had_lent_maps)) {
+            vram_limiter_.reset();
+            mind_card_vram(/*allow_grow=*/true);
+        }
         if (next_) next_->end_read();
         return;
     }
@@ -6870,6 +6927,10 @@ void Engine::end_read() {
     if (carry_lent_ || carry_cut_ > 0) carry_give();
     prompt_cut_ += extra_cut;
     if (prompt_lends_) lend_prompt();
+    if (exp_ && !all_cached() && !freeze_experts_ && minds_ > 0 && (kv_demoted_ || had_lent_maps)) {
+        vram_limiter_.reset();
+        mind_card_vram(/*allow_grow=*/true);
+    }
     if (next_) next_->end_read();
 }
 
