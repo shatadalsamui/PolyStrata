@@ -9475,12 +9475,12 @@ void Engine::use_scratch(bool batch) {
 void Engine::alloc() {
     // --dump-layers prints one token's stages
     rows_ = opt_.dump ? 1 : std::min(opt_.prompt_batch, opt_.max_context);
-    // A read keeps its packs' residual rows in VRAM (r_, lent with the prompt's buffers) while they fit in a 1 GiB
-    // share; with more packs than that they spill to pinned memory per layer and back, which costs more PCIe time
-    // than the expert staging the shorter read repeats.
+    // A read keeps its packs' residual rows in VRAM (r_, lent with the prompt's buffers) while they fit in a 512 MiB
+    // share; with more packs than that they spill to pinned memory per layer and back, while keeping VRAM headroom
+    // for routed experts during mid/late-context follow-up prefills.
     const size_t read_pack_bytes =
         std::max(streams(), draft_ ? 3 : 1) * (size_t) rows_ * (size_t) n_embd_ * sizeof(float);
-    r_packs_max_ = (int) std::clamp<size_t>((size_t(1) << 30) / std::max<size_t>(read_pack_bytes, 1), 2, 64);
+    r_packs_max_ = (int) std::clamp<size_t>((size_t(512) << 20) / std::max<size_t>(read_pack_bytes, 1), 2, 64);
     r_packs_ = std::min(2, r_packs_max_);
     const size_t most = std::min<size_t>((size_t) r_packs_max_ * (size_t) rows_, opt_.max_context);
     read_rows_ = rows_ < kStageRows ? rows_ : std::max(rows_, (int) most / rows_ * rows_);
