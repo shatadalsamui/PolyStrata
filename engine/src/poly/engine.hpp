@@ -1997,6 +1997,8 @@ protected:
     int n_expert_ = 0, n_used_ = 0, n_ff_exp_ = 0, n_ff_shexp_ = 0, n_moe_ = 0;
     int rows_ = 1;            ///< tokens the scratch is sized for
     int read_rows_ = 1;       ///< the most tokens read() takes
+    int r_packs_ = 2;         ///< packs of read() rows r_ holds on the card (read() sets it for its length)
+    int r_packs_max_ = 2;     ///< the most packs a read's r_ may hold, within the residual VRAM budget
     // read()'s calls between two layers: r_ holds two calls' rows, and with more calls than that the others'
     // wait in host memory, copied out and in beside the card's work on the call between
     struct Call {

@@ -16,7 +16,7 @@
 
 namespace strata::poly::prefill_q8 {
 
-constexpr int kMaxSegments = 3;
+constexpr int kMaxSegments = 5;
 constexpr int kMaxDecodeMats = 5;
 
 /// PolyStrata-internal GGUF type sentinel for GPU-only in-place repacked q8_planes tensors (#2015).

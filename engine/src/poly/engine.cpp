@@ -9443,8 +9443,7 @@ void Engine::shared_scratch() {
     const size_t ff = n * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
     const size_t card_ff =
         n_ff_exp_ > 0 ? std::max(ff, (size_t) card_rows() * 2 * (size_t) n_ff_exp_) : ff;
-    // the draft block works in it too (draft_input()); read() keeps two calls' rows in it
-    r_ = fbuf(std::max(streams(), draft_ ? 3 : 1) * (size_t) (read_rows_ > rows_ ? 2 : 1) * n * n_embd_);
+    // the draft block works in it too (draft_input()); read() keeps its packs' rows in it
     cur_ = fbuf(e);
     xn_ = fbuf(e);
     ao_ = fbuf(e);
@@ -9456,6 +9455,11 @@ void Engine::shared_scratch() {
     rl_ = fbuf(n * n_expert_);
     logits_ = fbuf((size_t) n_vocab_);
     if (buf_rows_ >= kStageRows && bf16_max_ > 0) wf_ = fbuf(bf16_max_);   // a BF16 matrix as floats, for lin()
+    // At the end of the shared scratch so its address does not move with the number of packs a read keeps:
+    // read() holds all of its packs' residual rows here when they fit, with no spill to host memory per layer.
+    const size_t r_packs = buf_rows_ >= kStageRows && read_rows_ > rows_ ? (size_t) r_packs_
+                                                                      : (read_rows_ > rows_ ? (size_t) 2 : (size_t) 1);
+    r_ = fbuf(std::max(streams(), draft_ ? 3 : 1) * r_packs * n * n_embd_);
 }
 
 void Engine::use_scratch(bool batch) {
@@ -9471,7 +9475,14 @@ void Engine::use_scratch(bool batch) {
 void Engine::alloc() {
     // --dump-layers prints one token's stages
     rows_ = opt_.dump ? 1 : std::min(opt_.prompt_batch, opt_.max_context);
-    const size_t most = std::min<size_t>(kReadBytes / ((size_t) streams() * n_embd_ * sizeof(float)), opt_.max_context);
+    // A read keeps its packs' residual rows in VRAM (r_, lent with the prompt's buffers) while they fit in a 1 GiB
+    // share; with more packs than that they spill to pinned memory per layer and back, which costs more PCIe time
+    // than the expert staging the shorter read repeats.
+    const size_t read_pack_bytes =
+        std::max(streams(), draft_ ? 3 : 1) * (size_t) rows_ * (size_t) n_embd_ * sizeof(float);
+    r_packs_max_ = (int) std::clamp<size_t>((size_t(1) << 30) / std::max<size_t>(read_pack_bytes, 1), 2, 64);
+    r_packs_ = std::min(2, r_packs_max_);
+    const size_t most = std::min<size_t>((size_t) r_packs_max_ * (size_t) rows_, opt_.max_context);
     read_rows_ = rows_ < kStageRows ? rows_ : std::max(rows_, (int) most / rows_ * rows_);
     rec_n_ = recurrent_floats();
     const size_t dh = (size_t) draft_h_floats();
@@ -9600,9 +9611,11 @@ void Engine::alloc() {
     if (tiles) mmq_ = std::make_unique<Mmq>();
 
     buf_rows_ = rows_;
-    shared_scratch();   // the first pass only counts
+    r_packs_ = r_packs_max_;
+    shared_scratch();   // the first pass only counts (with the most packs r_ may hold)
     assign_scratch();
     const size_t batch_floats = scratch_at_;
+    r_packs_ = std::min(2, r_packs_max_);
     // The scratch in two layouts where the prompt's buffers are lent (below) and the architecture can: the one for
     // a prompt's batch is lent with them, and a call of a few tokens has a layout of its own.  At a prompt batch of
     // 2,048 Qwen3.6's scratch is 450 MB, of which the few tokens' layout keeps some 70 (the attention's scores).
@@ -10136,19 +10149,24 @@ void Engine::mark_buffers() {
 std::vector<uint8_t*> Engine::stage_marks(const Mark* marks, int n_marks) {
     std::vector<uint8_t*> staged((size_t) n_marks, nullptr);
     const size_t bytes = card_raw_state_bytes();
+    size_t with_state = 0;
+    for (int m = 0; m < n_marks; ++m)
+        if (marks[m].state) ++with_state;
+    // the first goes through h_state_ once save_state() has made it the state's size
+    marks_wanted_ = std::max(marks_wanted_, with_state > 0 ? with_state - 1 : 0);
+    // Make the pinned buffers before the read starts: on the first request they were made only between
+    // requests, so its checkpoints copied into pageable memory on the compute stream and held the card.
+    if (with_state > 1) mark_buffers();
     bool first = h_state_bytes_ >= bytes;
-    size_t k = 0, with_state = 0;
+    size_t k = 0;
     for (int m = 0; m < n_marks; ++m) {
         if (!marks[m].state) continue;
-        ++with_state;
         if (std::exchange(first, false)) {
             staged[(size_t) m] = h_state_;
             continue;
         }
         if (h_mark_bytes_ >= bytes && k < h_marks_.size()) staged[(size_t) m] = h_marks_[k++];
     }
-    // the first goes through h_state_ once save_state() has made it the state's size
-    marks_wanted_ = std::max(marks_wanted_, with_state > 0 ? with_state - 1 : 0);
     return staged;
 }
 
@@ -17689,6 +17707,7 @@ void Engine::run(const int32_t* tokens, int n) {
     if (n < 1 || n > rows_) throw std::logic_error("eval takes 1 to max_rows() tokens");
     lock_idle_.store(false, std::memory_order_relaxed);
     if (!block_pass_) mind_card_vram(/*allow_grow=*/false);
+    r_packs_ = std::min(2, r_packs_max_);
     if (n >= moe_stage_min_rows()) take_prompt(n);
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
@@ -20696,6 +20715,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         throw std::logic_error("read takes 1 to max_read() tokens, co-reads among them");
     lock_idle_.store(false, std::memory_order_relaxed);
     if (opt_.prefill_cache_bias > 0.f && all >= moe_stage_min_rows()) sync_prefill_bias();
+    r_packs_ = std::clamp((all + rows_ - 1) / rows_, std::min(2, r_packs_max_), r_packs_max_);
     if (all >= moe_stage_min_rows()) take_prompt((n_marks > 0 || n_co > 0 || all > rows_) ? rows_ : all);
     for (const Image& im : images_)
         if (im.at < pos_ + n && im.at + im.n > pos_)
@@ -20882,7 +20902,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     }
     // STRATA_POLY_STAGE_NEXT: where a call's row tables go to the card by a kernel (kernel_tables_): a copy of them
     // would wait behind the next layer's experts on the card's one upload copy engine
-    widen_stage(opt_.stage_ring && opt_.stage_next && kernel_tables_ && !groups && n_packs <= 2);
+    widen_stage(opt_.stage_ring && opt_.stage_next && kernel_tables_ && !groups && n_packs <= r_packs_);
     turn = share_to(hi_);
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
@@ -20901,7 +20921,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * rows_ * e_row;   // a call's rows of r_
     float* const r0 = r_;
     const int64_t pos0 = pos_;
-    const bool host = n_packs > 2;
+    const bool host = n_packs > r_packs_;
     if (host && (!h_res_buf_.ptr || h_res_buf_.rows < all))
         alloc_h_res(all, r_bytes);
     const auto home = [&](int p) { return h_res_buf_.ptr + (size_t) packs_[(size_t) p].at * r_row; };
