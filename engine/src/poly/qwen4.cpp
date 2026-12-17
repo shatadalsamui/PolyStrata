@@ -37,6 +37,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -50,7 +51,9 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #elif defined(__linux__)
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #endif
 
@@ -561,7 +564,7 @@ void Qwen4::load_geometry() {
             std::fprintf(stderr, "strata-poly: qwen4: STRATA_PLE_DIRECT=auto: %s (PLE table %.2f GiB, host RAM %.1f GiB)\n",
                          want_direct ? "direct reader" : "mapped", (double) payload / 1073741824.0,
                          (double) ple_ram / 1073741824.0);
-        if (want_direct) {
+        {
             std::string ple_path;
             uint64_t ple_off = 0;
             bool have_loc = false;
@@ -577,7 +580,14 @@ void Qwen4::load_geometry() {
                     have_loc = true;
                 }
             }
-            if (have_loc) {
+            ple_file_path_ = ple_path;
+            ple_file_off_ = ple_off;
+            ple_file_loc_ = have_loc;
+        }
+        if (want_direct) {
+            if (ple_file_loc_) {
+                const std::string& ple_path = ple_file_path_;
+                const uint64_t ple_off = ple_file_off_;
                 size_t cache_rows = size_t(1) << 20;
                 if (const char* v = std::getenv("STRATA_PLE_CACHE_ROWS"); v && *v) {
                     char* end = nullptr;
@@ -3519,6 +3529,8 @@ bool Qwen4::qsa_gather_fits(int64_t cells) const {
 }
 
 void Qwen4::read_begins(const int32_t* tokens, int n) {
+    if (has_ple_ && runs(ple_layer_))
+        ple_warm_pause_.store(n < 32768, std::memory_order_relaxed);
     if (pos_ < qsa_mc_hi_) qsa_mc_clear();   // the read rewrites cells the cache holds
     if (qsa_gather_on() && pos_ + n > kv_ring()) qsa_gather_rows(pos_ + n);
     if (!ple_direct_ || !ple_ahead_ || !has_ple_ || !runs(ple_layer_) || n < 2) return;
@@ -3878,11 +3890,21 @@ void Qwen4::start_ple_warmer() {
     const size_t avail = host_ram_available();
     const size_t pending_cold = pending_cold_expert_ram_bytes();
     // Only warm once load() has finished sizing VRAM/RAM experts and only when the host comfortably
-    // holds the entire PLE table alongside pending cold routed experts plus >= 4 GiB headroom.
+    // holds the entire PLE table alongside pending cold routed experts plus the OS headroom.
     if (!should_warm_ple_table(avail, total, pending_cold)) return;
     ple_warm_stop_.store(false, std::memory_order_relaxed);
     const uint8_t* base = ple_table_;
     ple_warmer_ = std::thread([this, base, total] {
+        // Let a prompt's first chunk finish its own PLE gathers before the background warm-up starts.
+        for (int i = 0; i < 30 && !ple_warm_stop_.load(std::memory_order_relaxed); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        auto wait_unpaused = [&]() {
+            while (!ple_warm_stop_.load(std::memory_order_relaxed)) {
+                if (!ple_warm_pause_.load(std::memory_order_relaxed)) return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            return false;
+        };
         constexpr size_t kChunk = size_t(4) << 20;
 #if defined(__APPLE__)
         const size_t pg = (size_t) std::max<long>(getpagesize(), 4096);
@@ -3890,15 +3912,68 @@ void Qwen4::start_ple_warmer() {
         constexpr size_t pg = 4096;
 #endif
         volatile uint8_t sink = 0;
-        for (size_t off = 0; off < total; off += kChunk) {
-            if (ple_warm_stop_.load(std::memory_order_relaxed)) break;
-            const size_t len = std::min(kChunk, total - off);
+        size_t done = 0;
 #if defined(__linux__) || defined(__APPLE__)
-            const uintptr_t a = (uintptr_t) (base + off) & ~(uintptr_t) (pg - 1);
-            const uintptr_t b = (uintptr_t) (base + off + len);
-            if (b > a) (void) madvise((void*) a, b - a, MADV_WILLNEED);
+        if (ple_file_loc_) {
+            // Sequential buffered reads populate the page cache at NVMe speed; the mapped table is MADV_RANDOM,
+            // so touching it page by page would fault one 4 KiB page at a time.
+            constexpr int kThreads = 4;
+            const size_t per = (total + kThreads - 1) / kThreads;
+            std::atomic<size_t> warmed{0};
+            std::vector<std::thread> ts;
+            for (int t = 0; t < kThreads; ++t) {
+                const size_t lo = per * (size_t) t;
+                const size_t hi = std::min(total, lo + per);
+                if (lo >= hi) continue;
+                ts.emplace_back([this, base, lo, hi, &warmed, &wait_unpaused, pg] {
+                    constexpr size_t kChunk = size_t(4) << 20;
+#if defined(__linux__) && defined(SYS_ioprio_set)
+                    // Idle I/O class: the warmer fills page-cache gaps between prompt bursts instead of competing
+                    // with the prompt's own random PLE reads.
+                    (void) ::syscall(SYS_ioprio_set, 1, 0, 3 << 13);
 #endif
-            for (size_t i = 0; i < len; i += pg) sink ^= base[off + i];
+                    const int fd = ::open(ple_file_path_.c_str(), O_RDONLY | O_CLOEXEC);
+                    if (fd < 0) return;
+                    std::vector<uint8_t> buf(kChunk);
+                    size_t got_total = 0;
+                    for (size_t off = lo; off < hi; off += kChunk) {
+                        if (ple_warm_stop_.load(std::memory_order_relaxed)) break;
+                        while (ple_warm_pause_.load(std::memory_order_relaxed) &&
+                               !ple_warm_stop_.load(std::memory_order_relaxed))
+                            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                        if (ple_warm_stop_.load(std::memory_order_relaxed)) break;
+                        const size_t len = std::min(kChunk, hi - off);
+                        const ssize_t got = ::pread(fd, buf.data(), len, (off_t) (ple_file_off_ + off));
+                        if (got <= 0) break;
+                        got_total += (size_t) got;
+                    }
+                    ::close(fd);
+                    warmed.fetch_add(got_total, std::memory_order_relaxed);
+                    if (got_total == hi - lo && wait_unpaused()) {
+                        // Populate the process's page tables too: the mapping is MADV_RANDOM, so each random
+                        // gather would otherwise take a minor fault per 4 KiB page even with the page cached.
+                        volatile uint8_t sink = 0;
+                        for (size_t off = lo; off < hi; off += pg) sink ^= base[off];
+                        (void) sink;
+                    }
+                });
+            }
+            for (auto& th : ts) th.join();
+            done = warmed.load(std::memory_order_relaxed);
+        }
+#endif
+        if (done == 0) {
+            for (size_t off = 0; off < total; off += kChunk) {
+                if (ple_warm_stop_.load(std::memory_order_relaxed)) break;
+                const size_t len = std::min(kChunk, total - off);
+#if defined(__linux__) || defined(__APPLE__)
+                const uintptr_t a = (uintptr_t) (base + off) & ~(uintptr_t) (pg - 1);
+                const uintptr_t b = (uintptr_t) (base + off + len);
+                if (b > a) (void) madvise((void*) a, b - a, MADV_WILLNEED);
+#endif
+                for (size_t i = 0; i < len; i += pg) sink ^= base[off + i];
+                done = off + len;
+            }
         }
         (void) sink;
     });
@@ -4041,8 +4116,8 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                                  B.wqkv_gate.scale == 1.0f && B.beta_alpha.scale == 1.0f;
             gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), par_gdn);
 #endif
-            lin(B.wqkv_gate, xn_, qkv_gate_, n, xq_);
-            lin(B.beta_alpha, xn_, beta_alpha_, n, xq_);
+            lin(B.wqkv_gate, xn_, qkv_gate_, n, qx(B.wqkv_gate, n));
+            lin(B.beta_alpha, xn_, beta_alpha_, n, qx(B.beta_alpha, n));
         }
         const bool q_wo = mat_uses_q8_1(B.wo, n) && (d_inner_ % 32 == 0);
         if (rows_of_) {
@@ -4127,7 +4202,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             const Dev* ws[2] = {&B.wqkv_gate, &B.beta_alpha};
             float* ys[2] = {qkv_gate_, beta_alpha_};
             if (!lin_mixed(ws, ys, 2, n)) {
-                lin_pair(B.wqkv_gate, B.beta_alpha, xn_, qkv_gate_, beta_alpha_, n, xq_);
+                lin_pair(B.wqkv_gate, B.beta_alpha, xn_, qkv_gate_, beta_alpha_, n, qx2(B.wqkv_gate, B.beta_alpha, n));
             }
             const bool q_wo = mat_uses_q8_1(B.wo, n) && (d_inner_ % 32 == 0);
             q4_gdn_decode_fused_seqs(qkv_gate_, beta_alpha_, fp(B.conv), segs, qkv_, alpha_, beta_,
@@ -4164,8 +4239,8 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             const Dev* ws[2] = {&B.wqkv_gate, &B.beta_alpha};
             float* ys[2] = {qkv_gate_, beta_alpha_};
             if (!lin_mixed(ws, ys, 2, n)) {
-                lin(B.wqkv_gate, xn_, qkv_gate_, n, xq_);
-                lin(B.beta_alpha, xn_, beta_alpha_, n, xq_);
+                lin(B.wqkv_gate, xn_, qkv_gate_, n, qx(B.wqkv_gate, n));
+                lin(B.beta_alpha, xn_, beta_alpha_, n, qx(B.beta_alpha, n));
             }
             const bool q_wo = B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
                               !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
@@ -4186,17 +4261,17 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
     float* alpha = alpha_;
     float* beta = beta_;
     if (B.wqkv_gate.p && B.beta_alpha.p) {
-        lin_pair(B.wqkv_gate, B.beta_alpha, xn_, qkv_gate_, beta_alpha_, n, xq_);
+        lin_pair(B.wqkv_gate, B.beta_alpha, xn_, qkv_gate_, beta_alpha_, n, qx2(B.wqkv_gate, B.beta_alpha, n));
     } else {
         if (B.wqkv_gate.p) {
-            lin(B.wqkv_gate, xn_, qkv_gate_, n, xq_);
+            lin(B.wqkv_gate, xn_, qkv_gate_, n, qx(B.wqkv_gate, n));
         } else {
-            lin_pair(B.wqkv, B.wz, xn_, proj_, z_, n, xq_);
+            lin_pair(B.wqkv, B.wz, xn_, proj_, z_, n, qx2(B.wqkv, B.wz, n));
         }
         if (B.beta_alpha.p) {
-            lin(B.beta_alpha, xn_, beta_alpha_, n, xq_);
+            lin(B.beta_alpha, xn_, beta_alpha_, n, qx(B.beta_alpha, n));
         } else {
-            lin_pair(B.alpha, B.beta, xn_, alpha_, beta_, n, xq_);
+            lin_pair(B.alpha, B.beta, xn_, alpha_, beta_, n, qx2(B.alpha, B.beta, n));
         }
     }
 
@@ -4380,7 +4455,7 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
     if (!kv_proj_done) {
         const Dev* ws[2] = {&B.wk, &B.wv};
         float* ys[2] = {kraw_, v_};
-        if (!lin_mixed(ws, ys, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+        if (!lin_mixed(ws, ys, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, qx2(B.wk, B.wv, n));
     }
     if (!k_rope_done) {
 #if !defined(STRATA_GPU_SYCL)
@@ -5179,7 +5254,7 @@ void Qwen4::attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos, i
         lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, nullptr);
         idx_store_pool(B, S, pos, n);
     }
-    lin(B.wq, xn_, qg_, n, xq_);
+    lin(B.wq, xn_, qg_, n, qx(B.wq, n));
     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
                    st_, nullptr, axes, sections_, nullptr);
     attn_store(B, S, pos, n);
@@ -5414,9 +5489,9 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         float* ys3[3] = {qg_, kraw_, v_};
         qkv_proj_done = lin_mixed(ws3, ys3, 3, n);
     }
-    if (!qkv_proj_done) lin(B.wq, xn_, qg_, n, xq_);
+    if (!qkv_proj_done) lin(B.wq, xn_, qg_, n, qx(B.wq, n));
     if (use_qsa_sel) {
-        if (!idx_proj_done) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, xq_);
+        if (!idx_proj_done) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, qx2(B.idx_q_proj, B.idx_k_proj, n));
         idx_store_pool(B, S, pos, n);
     }
     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
@@ -5437,7 +5512,7 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         if (!qkv_proj_done) {
             const Dev* ws[2] = {&B.wk, &B.wv};
             float* ys[2] = {kraw_, v_};
-            if (!lin_mixed(ws, ys, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+            if (!lin_mixed(ws, ys, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, qx2(B.wk, B.wv, n));
         }
         head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_,
                        st_, nullptr, axes, sections_, at + 1);
@@ -5498,7 +5573,7 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         if (!qkv_proj_done) {
             const Dev* ws[2] = {&B.wk, &B.wv};
             float* ys[2] = {kraw_, v_};
-            if (!lin_mixed(ws, ys, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+            if (!lin_mixed(ws, ys, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, qx2(B.wk, B.wv, n));
         }
         head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_,
                        st_, nullptr, axes, sections_, nullptr);
@@ -5602,13 +5677,13 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                 qkv_proj_done = lin_mixed(ws3, ys3, 3, n);
             }
             if (!qkv_proj_done) {
-                lin(B.wq, xn_, qg_, n, xq_);
-                lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+                lin(B.wq, xn_, qg_, n, qx(B.wq, n));
+                lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, qx2(B.wk, B.wv, n));
                 qkv_proj_done = true;
             }
             if (B.idx_block > 0 && !idx_proj_done) {
-                if (use_qsa) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, xq_);
-                else lin(B.idx_k_proj, xn_, idx_kraw_, n, xq_);
+                if (use_qsa) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, qx2(B.idx_q_proj, B.idx_k_proj, n));
+                else lin(B.idx_k_proj, xn_, idx_kraw_, n, qx(B.idx_k_proj, n));
             }
         }
         {
@@ -5662,7 +5737,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             if (use_qsa) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, nullptr);
             else lin(B.idx_k_proj, xn_, idx_kraw_, n);
         }
-        if (!qkv_proj_done) lin(B.wq, xn_, qg_, n, xq_);
+        if (!qkv_proj_done) lin(B.wq, xn_, qg_, n, qx(B.wq, n));
         if (B.idx_block > 0) {
             if (tree_verify_ && qsa_ro_kraw_ && S.qsa_ro_idx >= 0) {
                 float* dst = qsa_ro_kraw_ + (size_t) S.qsa_ro_idx * 8u * (size_t) idx_dim_;
@@ -5696,7 +5771,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         qkv_proj_done = lin_mixed(ws3, ys3, 3, n);
     }
     if (B.idx_block > 0) {
-        if (!idx_proj_done) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, xq_);
+        if (!idx_proj_done) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, qx2(B.idx_q_proj, B.idx_k_proj, n));
 #if !defined(STRATA_GPU_SYCL)
         if (tree_verify_ && qsa_ro_kraw_ && S.qsa_ro_idx >= 0) {
             float* dst = qsa_ro_kraw_ + (size_t) S.qsa_ro_idx * 8u * (size_t) idx_dim_;
@@ -5706,7 +5781,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 #endif
         idx_store_pool(B, S, pos, n);
     }
-    if (!qkv_proj_done) lin(B.wq, xn_, qg_, n, xq_);
+    if (!qkv_proj_done) lin(B.wq, xn_, qg_, n, qx(B.wq, n));
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (tree_verify_ && at) {
         head_norm_rope_rows(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, n, rms_eps_,
@@ -5964,8 +6039,8 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
             q4_idx_store_pool_seg(idx_kraw_, fp(B.idx_k_norm), layer_slots, row_map, at,
                                   idx_dim_, B.idx_block, n_rot_, theta_scale_, sections_, n, rms_eps_, st_);
         }
-        if (!store_only) lin(B.wq, xn_, qg_, n, xq_);
-        lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+        if (!store_only) lin(B.wq, xn_, qg_, n, qx(B.wq, n));
+        lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, qx2(B.wk, B.wv, n));
 
         if (!store_only) {
             head_norm_rope_rows(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_,
@@ -6071,8 +6146,8 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
         }
     }
     if (want_idx) {
-        if (store_only) lin(B.idx_k_proj, xn_, idx_kraw_, n, xq_);
-        else if (!idx_proj_done) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, xq_);
+        if (store_only) lin(B.idx_k_proj, xn_, idx_kraw_, n, qx(B.idx_k_proj, n));
+        else if (!idx_proj_done) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, qx2(B.idx_q_proj, B.idx_k_proj, n));
         if (n <= Q4IdxSeqs::kMax) {
             Q4IdxSeqs iseq;
             for (int r = 0; r < n; ++r) {
@@ -6095,10 +6170,10 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
 
     if (!qkv_proj_done) {
         SameX same(*this);
-        if (!store_only) lin(B.wq, xn_, qg_, n, xq_);
+        if (!store_only) lin(B.wq, xn_, qg_, n, qx(B.wq, n));
         const Dev* ws2[2] = {&B.wk, &B.wv};
         float* ys2[2] = {kraw_, v_};
-        if (!lin_mixed(ws2, ys2, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+        if (!lin_mixed(ws2, ys2, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, qx2(B.wk, B.wv, n));
     }
 
     // Check if any sequence exceeds idx_top_k_ (requiring QSA sparse path) or BasinKV resident_tokens under --basinkv-qsa.
@@ -6477,7 +6552,18 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     // (poly_tohalf -> FP16), never xq_ (Q8_1). Skipping wasted Q8_1 quantization inside q4_gr_gate_mean saves ~40 ms/16K.
     void* const gr_xq = (n >= kStageRows && mmq_ && mm_rows_active(n_embd_)) ? nullptr : xq_;
 #else
-    void* const gr_xq = xq_;
+    // During a prompt batch every dense linear goes through DenseTc/Mmq (which read the FP32/BF16 input,
+    // not xq_), so skip the Q8_1 quantization of gr_finish unless a weight in this layer still needs it.
+    auto xq_unused = [&](const Dev& d) { return !mat_uses_q8_1(d, n); };
+    const bool prompt_gr_xq_unused =
+        n >= kStageRows && dense_tc_ && !recording_ &&
+        xq_unused(B.wqkv_gate) && xq_unused(B.wqkv) && xq_unused(B.wz) &&
+        xq_unused(B.beta_alpha) && xq_unused(B.alpha) && xq_unused(B.beta) &&
+        xq_unused(B.wq) && xq_unused(B.wk) && xq_unused(B.wv) && xq_unused(B.wo) &&
+        xq_unused(B.idx_q_proj) && xq_unused(B.idx_k_proj) &&
+        xq_unused(L.gate_inp) && xq_unused(B.sh_gate_inp) &&
+        xq_unused(L.sh_gate) && xq_unused(L.sh_up) && xq_unused(L.sh_down);
+    void* const gr_xq = prompt_gr_xq_unused ? nullptr : xq_;
 #endif
     if (deferred) {
 #if defined(STRATA_GPU_METAL)
@@ -6573,7 +6659,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                 } else {
                     // High-occupancy path for n <= 3 (n_ff_shexp/32 < 64 TGs): lin_pair uses 1024-TG fast1 (~647 GB/s)
                     // saturating all 64 M5 Ultra cores instead of 16-TG k1_gu_swiglu_q8 (~108 GB/s).
-                    lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
+                    lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, qx2(L.sh_gate, L.sh_up, n));
                     sh_gu_mode_ = 2;
                 }
             }
@@ -7178,6 +7264,7 @@ void Qwen4::on_read_done(int64_t pos0, int n) {
 }
 
 void Qwen4::on_end_read() {
+    ple_warm_pause_.store(false, std::memory_order_relaxed);
     prompt_end_hint_ = -1;
     if (dmtp_ && dmtp_ring_dirty_) {
         if (dmtp_pending_n_ > 0) flush_dmtp_pending();
@@ -8071,11 +8158,12 @@ void Qwen4::router_scores(const Layer& L, int n) {
         q4_router_plus_shgate(L.gate_inp.p, L.gate_inp.type == kTypeBF16, fp(blocks_[(size_t) il].sh_gate_inp),
                               xn_, rl_, sg_, n_embd_, n_expert_, n, st_);
 #else
-        lin_pair(L.gate_inp, blocks_[(size_t) il].sh_gate_inp, xn_, rl_, sg_, n, xq_);
+        lin_pair(L.gate_inp, blocks_[(size_t) il].sh_gate_inp, xn_, rl_, sg_, n,
+                 qx2(L.gate_inp, blocks_[(size_t) il].sh_gate_inp, n));
 #endif
         return;
     }
-    Engine::router_scores(L, n);
+    lin(L.gate_inp, xn_, rl_, n, qx(L.gate_inp, n));
 }
 
 #if defined(STRATA_GPU_METAL)
@@ -8313,7 +8401,7 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
 #endif
     const Dev* ws[2] = {&L.sh_gate, &L.sh_up};
     float* ys[2] = {g_, u_};
-    if (!lin_mixed(ws, ys, 2, n)) lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
+    if (!lin_mixed(ws, ys, 2, n)) lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, qx2(L.sh_gate, L.sh_up, n));
     if (q_down) {
         q4_swiglu_clamp_q8_1(g_, u_, q8_, n_ff_shexp_, n, clamp_shexp_[(size_t) il], st_);
         lin(L.sh_down, h_, fo_, n, q8_);
@@ -8329,7 +8417,7 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
     if (can_sh_gu_swiglu_q8(L, il, n) && launch_sh_gu_swiglu_q8(L, il, n)) {
         lin(L.sh_down, h_, sh_dst, n, sh_q8_);
     } else {
-        lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
+        lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, qx2(L.sh_gate, L.sh_up, n));
         const bool q_down = (!std::isfinite(clamp_shexp_[(size_t) il]) || clamp_shexp_[(size_t) il] <= 0.f) &&
                             n < kStageRows && L.sh_down.p &&
                             L.sh_down.type != kTypeF32 && L.sh_down.type != kTypeBF16 && (n_ff_shexp_ % 32 == 0);

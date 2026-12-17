@@ -2550,6 +2550,7 @@ protected:
         std::string path;
     };
     std::vector<FileView> views_;   ///< the mapped files, for read_file()
+    void drop_file_cache(const void* p, size_t n);   ///< evict a mapped range's clean pages from the file cache
     // With Options::ram_experts_mib, the experts outside kept_ that an answer gives the CPU: read from the files into
     // slots of this memory (gate | up | down, as a card's slot).  Through the mapping they stayed in the working set
     // until trim(), and a long answer brought nearly all back.  kept_ and the slots fill the budget from the load

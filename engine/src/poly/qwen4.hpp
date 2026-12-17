@@ -576,6 +576,9 @@ private:
     int32_t ple_eos_ = 0, ple_img_ = 0;
     std::vector<uint64_t> ple_mult_, ple_offsets_, ple_vocab_sizes_;
     const uint8_t* ple_table_ = nullptr;   ///< the mapped table, only when the rows are not read from disk
+    std::string ple_file_path_;            ///< the table's file, for the page warmer
+    uint64_t ple_file_off_ = 0;            ///< the table's byte offset in that file
+    bool ple_file_loc_ = false;            ///< ple_file_path_/ple_file_off_ are valid
     uint32_t ple_type_ = 0;
     size_t ple_row_bytes_ = 0;
     uint64_t ple_table_rows_ = 0;
@@ -635,6 +638,7 @@ private:
     int sh_gu_mode_ = 0;               // 0=none, 1=sh_q8_ ready (fused ids_gu_swiglu), 2=g_/u_ ready (lin_pair)
     bool all_layers_moe_combine_ok_ = false;
     std::atomic<bool> ple_warm_stop_{false};
+    std::atomic<bool> ple_warm_pause_{false};   ///< a short prompt is running: leave the IO/CPU to it
     std::thread ple_warmer_;
     std::unique_ptr<Workers> ple_workers_;   ///< PLE row-gather pool: faults the table at a higher queue depth
     int prev_b6_rows_ = -1;
@@ -835,6 +839,11 @@ private:
     // Shared by the CUDA/HIP and Metal-test-host builds of qwen4.cpp (the
     // definition is unguarded), unlike the screen/MEGA_GRAPH state below.
     bool mat_uses_q8_1(const Dev& d, int n) const noexcept;
+    // xq_ only when the matrix's linear path will actually read Q8_1 blocks (nullptr lets lin() quantize x itself).
+    void* qx(const Dev& w, int n) const noexcept { return mat_uses_q8_1(w, n) ? xq_ : nullptr; }
+    void* qx2(const Dev& a, const Dev& b, int n) const noexcept {
+        return (mat_uses_q8_1(a, n) || mat_uses_q8_1(b, n)) ? xq_ : nullptr;
+    }
 
 #if !defined(STRATA_GPU_METAL)
     // W2-A: single shared 2-bit DraftHeadScreen table (shared across MTP, DMTP, and DFlash2 — 0 duplicate VRAM)

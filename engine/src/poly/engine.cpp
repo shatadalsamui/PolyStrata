@@ -724,6 +724,7 @@ void drop_pages(const uint8_t* p, size_t n) {
 #endif
 }
 
+
 #ifndef _WIN32
 // A file's handle whose reads skip the file cache: O_DIRECT (whole 4 KiB blocks into aligned memory), F_NOCACHE on
 // macOS; -1 where neither is there.
@@ -1484,6 +1485,39 @@ void step_way_took(const Engine* e, int r, bool halves, double ms) {
 }
 
 }  // namespace
+
+void Engine::drop_file_cache(const void* p, size_t n) {
+#if defined(__linux__)
+    if (!p || !n) return;
+    const size_t page = page_bytes();
+    const uintptr_t a = (uintptr_t) p, b = a + n;
+    auto evict = [&](const uint8_t* base, size_t bytes, const std::string& path) -> bool {
+        const uintptr_t vb = (uintptr_t) base;
+        if (a < vb || b > vb + bytes) return false;
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return true;
+        const uint64_t off = (uint64_t) (a - vb) / page * page;
+        const uint64_t end = ((uint64_t) (a - vb) + n + page - 1) / page * page;
+        (void) posix_fadvise(fd, (off_t) off, (off_t) (end - off), POSIX_FADV_DONTNEED);
+        ::close(fd);
+        return true;
+    };
+    if (!views_.empty()) {
+        for (const FileView& fv : views_)
+            if (evict(fv.base, fv.bytes, fv.path)) return;
+        return;
+    }
+    for (const Shards* sh : {gg_.get(), dg_.get()}) {
+        if (!sh) continue;
+        const auto v = sh->views();
+        for (size_t i = 0; i < v.size(); ++i)
+            if (v[i].first && evict(v[i].first, v[i].second, sh->paths()[i])) return;
+    }
+#else
+    (void) p;
+    (void) n;
+#endif
+}
 
 Engine::Engine() = default;
 
@@ -4906,12 +4940,16 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
     // returns.  Left until the end of the load, they and the experts the card took were the process's peak, 15 GB
     // of Qwen3.6 UD-Q3_K_M's 15.9 at any VRAM.
     struct Drop {
+        Engine* e;
         const uint8_t* p;
         size_t n;
         ~Drop() {
-            if (p) drop_pages(p, n);
+            if (p) {
+                drop_pages(p, n);
+                e->drop_file_cache(p, n);
+            }
         }
-    } drop{dense_ ? (const uint8_t*) home(*t).data(*t) : nullptr, bytes};
+    } drop{this, dense_ ? (const uint8_t*) home(*t).data(*t) : nullptr, bytes};
     if (want == kGuessMat && !fix && type_block_values(guess_type_) > 0 &&
         n_in % type_block_values(guess_type_) == 0 && (t->type == kTypeF32 || type_converts(t->type))) {
         const size_t row = strata::quant::row_bytes((int) guess_type_, n_in), out = row * (size_t) n_out;
@@ -9476,8 +9514,9 @@ void Engine::alloc() {
     // --dump-layers prints one token's stages
     rows_ = opt_.dump ? 1 : std::min(opt_.prompt_batch, opt_.max_context);
     // A read keeps its packs' residual rows in VRAM (r_, lent with the prompt's buffers) while they fit in a 512 MiB
-    // share; with more packs than that they spill to pinned memory per layer and back, while keeping VRAM headroom
-    // for routed experts during mid/late-context follow-up prefills.
+    // share; with more packs than that they spill to pinned memory per layer and back, which costs more PCIe time
+    // than the expert staging the shorter read repeats.  1 GiB gave only ~1.5% more cold-read speed but squeezed
+    // VRAM experts on 190K-220K follow-up turns on an 8 GB card.
     const size_t read_pack_bytes =
         std::max(streams(), draft_ ? 3 : 1) * (size_t) rows_ * (size_t) n_embd_ * sizeof(float);
     r_packs_max_ = (int) std::clamp<size_t>((size_t(512) << 20) / std::max<size_t>(read_pack_bytes, 1), 2, 64);
@@ -15450,6 +15489,26 @@ void Engine::build_mirror() {
     // the mapping's pages of every routed expert leave the working set: the mirror has the ones outside VRAM
     for (const Layer& L : layers_)
         if (L.moe) expert_bytes(L, 0, n_expert_, drop_pages);
+#if defined(__linux__)
+    // ...and their clean pages leave the file cache too: drop_pages() only unmaps PTEs, and the ~19 GiB of
+    // cached expert bytes otherwise crowd the PLE table (11 GiB) out of the host's page cache on a 48 GB PC.
+    for (const FileView& fv : views_) {
+        const int fd = ::open(fv.path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        const size_t pg = page_bytes(), vbase = (size_t) (uintptr_t) fv.base;
+        for (const Layer& L : layers_) {
+            if (!L.moe) continue;
+            expert_bytes(L, 0, n_expert_, [&](const uint8_t* p, size_t bytes) {
+                const size_t a = (size_t) (uintptr_t) p;
+                if (!p || !bytes || a < vbase || a + bytes > vbase + fv.bytes) return;
+                const uint64_t off = ((uint64_t) (a - vbase)) / pg * pg;
+                const uint64_t end = ((uint64_t) (a - vbase) + bytes + pg - 1) / pg * pg;
+                (void) posix_fadvise(fd, (off_t) off, (off_t) (end - off), POSIX_FADV_DONTNEED);
+            });
+        }
+        ::close(fd);
+    }
+#endif
     mirror_blocks_ = std::move(got);
     mirror_of_ = std::move(table);
     mirror_spare_ = std::move(spare);

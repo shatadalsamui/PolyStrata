@@ -20,7 +20,7 @@ inline size_t saturating_mul_sz(size_t a, size_t b) {
 // Minimum physical OS headroom preserved when pinning cold experts in RAM.
 inline constexpr size_t kPinnedRamHeadroomBytes = size_t(3) << 30;
 // Minimum physical OS headroom preserved when background-warming Qwen4's mmap'd PLE table.
-inline constexpr size_t kPleWarmHeadroomBytes = size_t(4) << 30;
+inline constexpr size_t kPleWarmHeadroomBytes = size_t(3) << 30;
 inline constexpr size_t kMinPoolBudgetForPartialLut = size_t(1) << 30;
 inline constexpr size_t kMaxPartialLutPoolSlice = size_t(512) << 20;
 inline constexpr size_t kColdLutAlignBytes = 64;
