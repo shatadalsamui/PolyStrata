@@ -2010,17 +2010,24 @@ void Qwen4::alloc_caches() {
                 S.idx_raw_ring = (float*) seq_alloc((size_t) kIdxRawRing * (size_t) idx_dim_ * sizeof(float),
                                                     "QSA indexer raw ring");
                 if (ring > 0) {
+                    const bool b16 = use_idx_pool_bf16();
+                    static bool bf16_said = false;
+                    if (b16 && !std::exchange(bf16_said, true))
+                        std::fprintf(stderr, "strata-poly: Qwen4 idx_pool: BF16 (256 B/block, cp.async+ldmatrix TC scoring)\n");
+                    const size_t pool_row_b = (size_t) idx_dim_ * (b16 ? sizeof(uint16_t) : sizeof(float));
                     // Under --kv-resident, kv_alloc() caps reservations to opt_.kv_resident rows, whereas QSA
-                    // pools and scores every block across the full opt_.max_context (512 B per 4-token block).
+                    // pools and scores every block across the full opt_.max_context (512 B FP32 / 256 B BF16 per 4-token block).
                     const size_t n_blocks = (size_t) ((opt_.max_context + B.idx_block - 1) / B.idx_block);
-                    // --kv-block-stage-above reads prompts with the whole cache in VRAM: the pool grows with the context as
-                    // the other arrays do, not 335 MB at once (262,144 tokens) that the experts could have had
-                    if (kv_staged_) S.idx_pool = (float*) kv_alloc_lazy((size_t) idx_dim_ * sizeof(float), B.idx_block);
-                    else
-                    S.idx_pool = (float*) seq_alloc(n_blocks * (size_t) idx_dim_ * sizeof(float),
-                                                    "QSA indexer pool (streamed KV)");
+                    void* ptr = nullptr;
+                    if (kv_staged_) ptr = kv_alloc_lazy(pool_row_b, B.idx_block);
+                    else ptr = seq_alloc(n_blocks * pool_row_b, "QSA indexer pool (streamed KV)");
+                    if (b16) S.idx_pool_bf16 = (uint16_t*) ptr;
+                    else S.idx_pool = (float*) ptr;
                 } else {
-                    S.idx_pool = (float*) kv_alloc((size_t) idx_dim_ * sizeof(float), B.idx_block);
+                    if (use_idx_pool_bf16())
+                        S.idx_pool_bf16 = (uint16_t*) kv_alloc((size_t) idx_dim_ * sizeof(uint16_t), B.idx_block);
+                    else
+                        S.idx_pool = (float*) kv_alloc((size_t) idx_dim_ * sizeof(float), B.idx_block);
                 }
             }
         }
@@ -3547,6 +3554,15 @@ void Qwen4::qsa_mc_clear() {
             ck(cudaMemsetAsync(M.slot_cell, 0xff, (size_t) qsa_mc_rows_ * sizeof(int32_t), cs(st_)), "QSA cell cache");
     qsa_mc_hi_ = 0;
 }
+bool Qwen4::use_idx_pool_bf16() const {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    return !basinkv_on() && !axes_ && !split_ && opt_.batch == 0 && idx_dim_ == 128 && idx_heads_ == 4 &&
+           q4_qsa_bf16_pool_supported();
+#else
+    return false;
+#endif
+}
+
 bool Qwen4::qsa_gather_fits(int64_t cells) const {
     if (!qsa_stamp_) return false;
     for (int i = 0; i < 4; ++i)
@@ -4588,6 +4604,14 @@ void Qwen4::idx_store_pool(Block& B, CacheSlot& S, int64_t pos, int n) {
     turns(pos, n, &first);
     const int32_t* baxes = recording_ ? nullptr : block_turns(pos, n, B.idx_block);
     const long long* at = recording_ ? at_ : nullptr;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (S.idx_pool_bf16) {
+        q4_idx_store_pool_bf16(idx_kraw_, fp(B.idx_k_norm), S.idx_raw_ring, S.idx_pool_bf16,
+                               idx_dim_, B.idx_block, n_rot_, theta_scale_, sections_,
+                               pos, first, n, rms_eps_, st_, at, baxes);
+        return;
+    }
+#endif
     q4_idx_store_pool(idx_kraw_, fp(B.idx_k_norm), S.idx_raw_ring, S.idx_pool,
                       idx_dim_, B.idx_block, n_rot_, theta_scale_, sections_,
                       pos, first, n, rms_eps_, st_, at, baxes);
@@ -5254,8 +5278,16 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int slot_idx, int64_t pos, 
 
     for (int off = 0; off < n; off += q_chunk) {
         const int m = std::min(q_chunk, n - off);
-        q4_qsa_score(iq_base + (size_t) off * (size_t) idx_heads_ * (size_t) idx_dim_, pool_base,
-                     score_, max_blocks, max_blocks, idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, nullptr);
+        const float* iq_sub = iq_base + (size_t) off * (size_t) idx_heads_ * (size_t) idx_dim_;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        if (!idx_pool && CS.idx_pool_bf16) {
+            if (!q4_qsa_score_bf16_pool(iq_sub, CS.idx_pool_bf16, score_, max_blocks, max_blocks, idx_heads_,
+                                        idx_dim_, B.idx_block, pos + off, m, st_, nullptr))
+                throw std::runtime_error("q4_qsa_score_bf16_pool launch failed");
+        } else
+#endif
+            q4_qsa_score(iq_sub, pool_base,
+                         score_, max_blocks, max_blocks, idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, nullptr);
         q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                     top_blocks, B.idx_block, pos + off, m, st_, nullptr);
         // If all rows of this sub-batch still fit in VRAM ring without wrapping, attend directly from VRAM.
@@ -6032,8 +6064,15 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 #endif
                 at_c = hk_at_off_ + piece;
             }
-            q4_qsa_score(idx_q_ + (size_t) off * iq, S.idx_pool, score_, max_blocks, max_blocks,
-                         idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at_c);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+            if (S.idx_pool_bf16) {
+                if (!q4_qsa_score_bf16_pool(idx_q_ + (size_t) off * iq, S.idx_pool_bf16, score_, max_blocks, max_blocks,
+                                            idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at_c))
+                    throw std::runtime_error("q4_qsa_score_bf16_pool launch failed");
+            } else
+#endif
+                q4_qsa_score(idx_q_ + (size_t) off * iq, S.idx_pool, score_, max_blocks, max_blocks,
+                             idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at_c);
             q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                         top_blocks, B.idx_block, pos + off, m, st_, at_c);
             if (hk_rec) {
@@ -7954,8 +7993,15 @@ void Qwen4::commit_ro_verify_tree(int n, const PolyCommitPath& path) {
             if (B.idx_block <= 0) continue;
             float* kraw_src = qsa_ro_kraw_ + (size_t) S.qsa_ro_idx * 8u * (size_t) idx_dim_;
             if (need_compact) q4_compact_rows_f32(kraw_src, (size_t) idx_dim_, n, path, st_);
-            q4_idx_store_pool(kraw_src, fp(B.idx_k_norm), S.idx_raw_ring, S.idx_pool, idx_dim_, B.idx_block, n_rot_,
-                              theta_scale_, sections_, pos_, turn0, n, rms_eps_, st_, nullptr, nullptr);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+            if (S.idx_pool_bf16)
+                q4_idx_store_pool_bf16(kraw_src, fp(B.idx_k_norm), S.idx_raw_ring, S.idx_pool_bf16, idx_dim_,
+                                       B.idx_block, n_rot_, theta_scale_, sections_, pos_, turn0, n, rms_eps_, st_,
+                                       nullptr, nullptr);
+            else
+#endif
+                q4_idx_store_pool(kraw_src, fp(B.idx_k_norm), S.idx_raw_ring, S.idx_pool, idx_dim_, B.idx_block, n_rot_,
+                                  theta_scale_, sections_, pos_, turn0, n, rms_eps_, st_, nullptr, nullptr);
         }
     }
 }
@@ -9562,7 +9608,7 @@ size_t Qwen4::card_row_bytes() const {
     else
         kv_b = (size_t) n_attn_slots_ * 2 * (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
     // One idx_pool slot per row that ends an idx_block (DeepSeek4 pattern).
-    const size_t idx_b = (size_t) n_qsa_slots_ * (size_t) idx_dim_ * sizeof(float);
+    const size_t idx_b = (size_t) n_qsa_slots_ * (size_t) idx_dim_ * (use_idx_pool_bf16() ? sizeof(uint16_t) : sizeof(float));
     return kv_b + idx_b;
 }
 
@@ -9648,17 +9694,19 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     }
 
     // Save QSA pooled indexer keys at the row index that completes each block.
-    const size_t key_b = (size_t) idx_dim_ * sizeof(float);
+    const bool b16 = use_idx_pool_bf16();
+    const size_t key_b = (size_t) idx_dim_ * (b16 ? sizeof(uint16_t) : sizeof(float));
     for (const CacheSlot& S : slots_) {
         const Block& B = blocks_[(size_t) S.il];
-        if (!S.idx_pool || B.idx_block <= 0) continue;
+        const uint8_t* p = b16 ? (const uint8_t*) S.idx_pool_bf16 : (const uint8_t*) S.idx_pool;
+        if (!p || B.idx_block <= 0) continue;
         const int64_t r = B.idx_block;
         const int64_t b0 = (first + r) / r - 1;
         const int64_t b1 = (first + n) / r;
         std::memset(dst, 0, (size_t) n * key_b);
         if (b1 > b0) {
             copy_rows_2d(dst + (size_t) (b0 * r + r - 1 - first) * key_b, (size_t) r * key_b,
-                         (const uint8_t*) S.idx_pool + (size_t) b0 * key_b, key_b, key_b, (size_t) (b1 - b0),
+                         p + (size_t) b0 * key_b, key_b, key_b, (size_t) (b1 - b0),
                          cudaMemcpyDeviceToHost, "save idx_pool");
         }
         dst += (size_t) n * key_b;
@@ -9769,15 +9817,17 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         }
     }
 
-    const size_t key_b = (size_t) idx_dim_ * sizeof(float);
+    const bool b16 = use_idx_pool_bf16();
+    const size_t key_b = (size_t) idx_dim_ * (b16 ? sizeof(uint16_t) : sizeof(float));
     for (const CacheSlot& S : slots_) {
         const Block& B = blocks_[(size_t) S.il];
-        if (!S.idx_pool || B.idx_block <= 0) continue;
+        uint8_t* p = b16 ? (uint8_t*) S.idx_pool_bf16 : (uint8_t*) S.idx_pool;
+        if (!p || B.idx_block <= 0) continue;
         const int64_t r = B.idx_block;
         const int64_t b0 = (first + r) / r - 1;
         const int64_t b1 = (first + n) / r;
         if (b1 > b0) {
-            copy_rows_2d((uint8_t*) S.idx_pool + (size_t) b0 * key_b, key_b,
+            copy_rows_2d(p + (size_t) b0 * key_b, key_b,
                          src + (size_t) (b0 * r + r - 1 - from) * key_b, (size_t) r * key_b,
                          key_b, (size_t) (b1 - b0), cudaMemcpyHostToDevice, "load idx_pool");
         }

@@ -4523,6 +4523,51 @@ void copy2(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, v
         throw std::runtime_error(std::string("copy2: ") + cudaGetErrorString(e));
 }
 
+__global__ void broadcast_streams_f32_vec4_kernel(const float4* __restrict__ src, float4* __restrict__ dst,
+                                                  int rows, int dim4, int streams) {
+    const size_t total = (size_t) rows * (size_t) dim4;
+    for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (size_t) gridDim.x * blockDim.x) {
+        const size_t t = idx / (size_t) dim4;
+        const size_t d = idx - t * (size_t) dim4;
+        const float4 v = src[idx];
+        float4* out = dst + (t * (size_t) streams) * (size_t) dim4 + d;
+        for (int h = 0; h < streams; ++h) out[(size_t) h * (size_t) dim4] = v;
+    }
+}
+
+__global__ void broadcast_streams_f32_scalar_kernel(const float* __restrict__ src, float* __restrict__ dst,
+                                                    int rows, int dim, int streams) {
+    const size_t total = (size_t) rows * (size_t) dim;
+    for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (size_t) gridDim.x * blockDim.x) {
+        const size_t t = idx / (size_t) dim;
+        const size_t d = idx - t * (size_t) dim;
+        const float v = src[idx];
+        float* out = dst + (t * (size_t) streams) * (size_t) dim + d;
+        for (int h = 0; h < streams; ++h) out[(size_t) h * (size_t) dim] = v;
+    }
+}
+
+void broadcast_streams_f32(const float* src, float* dst, int rows, int dim, int streams, void* stream) {
+    if (rows <= 0 || dim <= 0 || streams <= 0) return;
+    if ((dim & 3) == 0) {
+        const int dim4 = dim >> 2;
+        const size_t total = (size_t) rows * (size_t) dim4;
+        const unsigned blk = 256;
+        const unsigned grd = (unsigned) std::min<size_t>((total + blk - 1) / blk, 4096);
+        broadcast_streams_f32_vec4_kernel<<<grd, blk, 0, cs(stream)>>>(
+            reinterpret_cast<const float4*>(src), reinterpret_cast<float4*>(dst), rows, dim4, streams);
+    } else {
+        const size_t total = (size_t) rows * (size_t) dim;
+        const unsigned blk = 256;
+        const unsigned grd = (unsigned) std::min<size_t>((total + blk - 1) / blk, 4096);
+        broadcast_streams_f32_scalar_kernel<<<grd, blk, 0, cs(stream)>>>(src, dst, rows, dim, streams);
+    }
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("broadcast_streams_f32: ") + cudaGetErrorString(e));
+}
+
 __global__ void far_plan_kernel(const void* const* __restrict__ slots, const void* const* __restrict__ far,
                                 const int32_t* __restrict__ ids, int rr, int n_expert, uint8_t* stage, size_t stride,
                                 void** tab, FarFetch* fetch, int* count) {

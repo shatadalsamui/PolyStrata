@@ -303,8 +303,9 @@ private:
         float* s = nullptr;        ///< v_heads * s_dim * s_dim in state_
 
         // QSA / full attention state
-        float* idx_raw_ring = nullptr;   ///< seq_alloc: 32 * idx_dim floats
-        float* idx_pool = nullptr;       ///< kv_alloc: idx_dim floats per idx_block rows
+        float* idx_raw_ring = nullptr;       ///< seq_alloc: 32 * idx_dim floats
+        float* idx_pool = nullptr;           ///< kv_alloc: idx_dim floats per idx_block rows
+        uint16_t* idx_pool_bf16 = nullptr;   ///< kv_alloc (when use_idx_pool_bf16()): idx_dim bf16 per idx_block rows
         uint16_t* keys = nullptr;
         uint16_t* vals = nullptr;
         int8_t*   k_codes = nullptr;
@@ -740,6 +741,7 @@ private:
     bool qsa_host_rows(const CacheSlot& S) const { return S.h_k_codes || S.h_k_q4 || S.h_keys || S.h_k_nvfp4; }
     bool qsa_gather_rows(int64_t cells);
     bool qsa_gather_fits(int64_t cells) const;
+    bool use_idx_pool_bf16() const;
     // ... and the other calls past the ring (a token's, a window's): each token's cells into rows of their own
     // (qsa_slot_ tokens at a time), qsa_slot_ids_ the attend's ids.
     uint8_t* qsa_slot_buf_[4] = {};   ///< by plane

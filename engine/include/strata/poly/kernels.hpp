@@ -327,6 +327,10 @@ void axpy(const float* x, float a, float* acc, int n, bool add, void* stream);
 /// and write too, and a kernel's copy to or from it has none of the wait that a copy engine's has on Windows,
 /// some 25 microseconds between it and the launches beside it.
 void copy2(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, void* stream);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+/// Replicate single-stream rows src[rows, dim] into dst[rows, streams, dim] (CUDA/HIP).
+void broadcast_streams_f32(const float* src, float* dst, int rows, int dim, int streams, void* stream);
+#endif
 /// An expert the card lacks, for a call routed on the card: from its slot in the pinned mirror to a staging slot.
 struct FarFetch {
     const void* src;

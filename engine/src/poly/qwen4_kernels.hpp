@@ -174,6 +174,13 @@ void q4_idx_store_pool(const float* idx_kraw, const float* w_k_norm, float* idx_
                        int64_t pos, int64_t turn0, int rows, float eps, void* stream,
                        const long long* at = nullptr, const int32_t* block_axes = nullptr);
 
+/// BF16 variant of q4_idx_store_pool: pooling, RMSNorm, and IMRoPE run in FP32; only the final stored
+/// block key is rounded-to-nearest-even BF16 (matches block_scores_bf16_kernel bit-for-bit).
+void q4_idx_store_pool_bf16(const float* idx_kraw, const float* w_k_norm, float* idx_raw_ring, uint16_t* idx_pool_bf16,
+                            int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
+                            int64_t pos, int64_t turn0, int rows, float eps, void* stream,
+                            const long long* at = nullptr, const int32_t* block_axes = nullptr);
+
 /// Multi-sequence variant of q4_idx_store_pool for Engine::step() (up to 32 rows across sequences).
 struct Q4IdxSeqs {
     static constexpr int kMax = 32;
@@ -659,6 +666,15 @@ void q4_qsa_select_v2_override(int mode);
 bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, int score_stride,
                      int max_blocks, int idx_heads, int idx_dim, int idx_block,
                      int64_t pos, int rows, void* stream, const long long* at = nullptr);
+
+/// True when BF16 idx_pool TC scorer is supported on the current CUDA device (SM80+ and STRATA_IDX_POOL_BF16 != 0).
+bool q4_qsa_bf16_pool_supported();
+
+/// BF16 idx_pool QSA block scorer: cp.async + ldmatrix.x4 BF16 TC for prompt (rows > 8) and
+/// cp.async BF16 TC for decode/verify (rows <= 8). Bit-exact with block_scores_bf16_kernel on prompt.
+bool q4_qsa_score_bf16_pool(const float* idx_q, const uint16_t* idx_pool_bf16, float* score, int score_stride,
+                            int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                            int64_t pos, int rows, void* stream, const long long* at = nullptr);
 
 /// Opt-in QSA top-k selector: partitioned 4096-block prompt top-k (rows > 16), sm_90+ 8-CTA cluster decode top-k,
 /// and sm_89 1024-thread per-warp histogram register/wide decode top-k. Returns true if launched, false to fall back.

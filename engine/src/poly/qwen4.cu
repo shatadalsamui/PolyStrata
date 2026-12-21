@@ -962,9 +962,32 @@ q4_compact_rows_f32_kernel(float* __restrict__ buf, size_t row_floats, int n_kee
 
 // ---- 3. QSA Indexer & Sparse GQA Attention Kernels ----
 
+__device__ __forceinline__ uint16_t q4_f32_to_bf16_bits(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint16_t r;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(r) : "f"(v));
+    return r;
+#else
+    uint32_t u = __float_as_uint(v);
+    if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu)) return (uint16_t) ((u >> 16) | 0x0040u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
+#endif
+}
+
+template <typename PoolT>
+__device__ __forceinline__ void pool_store_elem(PoolT* dst, int idx, float val);
+template <>
+__device__ __forceinline__ void pool_store_elem<float>(float* dst, int idx, float val) { dst[idx] = val; }
+template <>
+__device__ __forceinline__ void pool_store_elem<uint16_t>(uint16_t* dst, int idx, float val) {
+    dst[idx] = q4_f32_to_bf16_bits(val);
+}
+
+template <typename PoolT>
 __device__ __forceinline__ void pool_and_rope_block(
         const float* __restrict__ raw_cur, const float* __restrict__ raw_ring,
-        const float* __restrict__ w_k_norm, float* __restrict__ dst_pool,
+        const float* __restrict__ w_k_norm, PoolT* __restrict__ dst_pool,
         int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
         long long p_end, long long p0, long long turn_first, const int32_t* block_axis3,
         float eps, float* s_vec, float* s_part) {
@@ -996,17 +1019,18 @@ __device__ __forceinline__ void pool_and_rope_block(
         const float theta = rp * powf(theta_scale, float(d));
         const float c = cosf(theta), s = sinf(theta);
         const float x0 = s_vec[d], x1 = s_vec[d + half];
-        dst_pool[d] = x0 * c - x1 * s;
-        dst_pool[d + half] = x0 * s + x1 * c;
+        pool_store_elem(dst_pool, d, x0 * c - x1 * s);
+        pool_store_elem(dst_pool, d + half, x0 * s + x1 * c);
     } else if (d >= n_rot) {
-        dst_pool[d] = s_vec[d];
+        pool_store_elem(dst_pool, d, s_vec[d]);
     }
 }
 
 // Small batch (rows <= kIdxRawRing - idx_block): pools completed blocks and writes raw keys to ring in one race-free launch.
+template <typename PoolT>
 __global__ void q4_idx_store_pool_small_kernel(
         const float* __restrict__ idx_kraw, const float* __restrict__ w_k_norm,
-        float* __restrict__ idx_raw_ring, float* __restrict__ idx_pool,
+        float* __restrict__ idx_raw_ring, PoolT* __restrict__ idx_pool,
         int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
         long long pos, long long turn0, float eps, const long long* __restrict__ at,
         const int32_t* __restrict__ block_axes) {
@@ -1030,9 +1054,10 @@ __global__ void q4_idx_store_pool_small_kernel(
 }
 
 // Large batch (rows > 12): step 1 pools completed blocks without writing ring; step 2 saves tail to ring.
+template <typename PoolT>
 __global__ void q4_idx_pool_only_kernel(
         const float* __restrict__ idx_kraw, const float* __restrict__ w_k_norm,
-        const float* __restrict__ idx_raw_ring, float* __restrict__ idx_pool,
+        const float* __restrict__ idx_raw_ring, PoolT* __restrict__ idx_pool,
         int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
         long long pos, long long turn0, float eps, const int32_t* __restrict__ block_axes) {
     __shared__ float s_vec[256];
@@ -4282,18 +4307,40 @@ void q4_idx_store_pool(const float* idx_kraw, const float* w_k_norm, float* idx_
     if (idx_dim <= 0 || idx_dim > 256 || (idx_dim % WARP) != 0)
         throw std::invalid_argument("q4_idx_store_pool: idx_dim must be a multiple of 32 up to 256");
     if (rows <= kIdxRawRing - idx_block) {
-        q4_idx_store_pool_small_kernel<<<rows, idx_dim, 0, cs(stream)>>>(
+        q4_idx_store_pool_small_kernel<float><<<rows, idx_dim, 0, cs(stream)>>>(
             idx_kraw, w_k_norm, idx_raw_ring, idx_pool, idx_dim, idx_block, n_rot, theta_scale, sections,
             (long long) pos, (long long) turn0, eps, at, block_axes);
     } else {
         if (at) throw std::invalid_argument("q4_idx_store_pool: device `at` is only for small decode/window rows");
-        q4_idx_pool_only_kernel<<<rows, idx_dim, 0, cs(stream)>>>(
+        q4_idx_pool_only_kernel<float><<<rows, idx_dim, 0, cs(stream)>>>(
             idx_kraw, w_k_norm, idx_raw_ring, idx_pool, idx_dim, idx_block, n_rot, theta_scale, sections,
             (long long) pos, (long long) turn0, eps, block_axes);
         q4_idx_save_tail_kernel<<<1, idx_dim, 0, cs(stream)>>>(
             idx_kraw, idx_raw_ring, idx_dim, idx_block, (long long) pos, rows);
     }
     launched("q4_idx_store_pool");
+}
+
+void q4_idx_store_pool_bf16(const float* idx_kraw, const float* w_k_norm, float* idx_raw_ring, uint16_t* idx_pool_bf16,
+                            int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
+                            int64_t pos, int64_t turn0, int rows, float eps, void* stream,
+                            const long long* at, const int32_t* block_axes) {
+    if (rows <= 0) return;
+    if (idx_dim <= 0 || idx_dim > 256 || (idx_dim % WARP) != 0)
+        throw std::invalid_argument("q4_idx_store_pool_bf16: idx_dim must be a multiple of 32 up to 256");
+    if (rows <= kIdxRawRing - idx_block) {
+        q4_idx_store_pool_small_kernel<uint16_t><<<rows, idx_dim, 0, cs(stream)>>>(
+            idx_kraw, w_k_norm, idx_raw_ring, idx_pool_bf16, idx_dim, idx_block, n_rot, theta_scale, sections,
+            (long long) pos, (long long) turn0, eps, at, block_axes);
+    } else {
+        if (at) throw std::invalid_argument("q4_idx_store_pool_bf16: device `at` is only for small decode/window rows");
+        q4_idx_pool_only_kernel<uint16_t><<<rows, idx_dim, 0, cs(stream)>>>(
+            idx_kraw, w_k_norm, idx_raw_ring, idx_pool_bf16, idx_dim, idx_block, n_rot, theta_scale, sections,
+            (long long) pos, (long long) turn0, eps, block_axes);
+        q4_idx_save_tail_kernel<<<1, idx_dim, 0, cs(stream)>>>(
+            idx_kraw, idx_raw_ring, idx_dim, idx_block, (long long) pos, rows);
+    }
+    launched("q4_idx_store_pool_bf16");
 }
 
 void q4_idx_store_pool_seqs(const float* idx_kraw, const float* w_k_norm, const Q4IdxSeqs& seqs,

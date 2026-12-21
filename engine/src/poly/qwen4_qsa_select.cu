@@ -203,6 +203,16 @@ __device__ __forceinline__ void mma_bf16_sel(float* c, const uint32_t* a, uint32
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+__device__ __forceinline__ void cp_async16_sel(void* smem_ptr, const void* gmem_ptr, bool pred) {
+    const uint32_t smem = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    if (pred) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem), "l"(gmem_ptr));
+    else asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 0;\n" :: "r"(smem), "l"(gmem_ptr));
+}
+__device__ __forceinline__ void cp_async_commit_sel() { asm volatile("cp.async.commit_group;\n"); }
+template <int N>
+__device__ __forceinline__ void cp_async_wait_sel() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+}
 __device__ __forceinline__ uint32_t tf32_hi(float x) {
     uint32_t r;
     asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
@@ -332,6 +342,240 @@ block_scores_bf16_kernel(const float* __restrict__ idx_q, const float* __restric
             }
         }
         if (more) store(1 - buf);
+        __syncthreads();
+        buf = 1 - buf;
+    }
+#endif
+}
+
+// BF16 idx_pool prompt scorer: cp.async double-buffered + ldmatrix.m8n8.x4.
+// Bit-exact with block_scores_bf16_kernel (idx_pool_bf16 stores the exact rn-BF16 keys).
+__global__ void __launch_bounds__(256, 2)
+block_scores_bf16_pool_kernel(const float* __restrict__ idx_q, const uint16_t* __restrict__ idx_pool,
+                              float* __restrict__ score, int score_stride, int max_blocks,
+                              int idx_block, long long pos, const long long* __restrict__ at, int rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(16) uint16_t ksm[];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
+    const int q0 = (int) blockIdx.y * BF_QT;
+    if (q0 >= rows) return;
+    const long long p0 = at ? at[0] : pos;
+    const int q_end = min(q0 + BF_QT, rows);
+    const int64_t hi = min((int64_t) max_blocks, (int64_t) ((p0 + q_end) / idx_block));
+    const int64_t first = (int64_t) blockIdx.x * BF_NB;
+    const int64_t stride = (int64_t) gridDim.x * BF_NB;
+    const float inv_sqrt_d = rsqrtf((float) IDX_DIM);
+    const float NEG = sel_neg_inf();
+
+    uint32_t qa[IDX_DIM / 16][4];
+    long long nbid[2];
+    int qrow[2];
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int r = warp * 16 + gid + half * 8;
+        qrow[half] = q0 + (r >> 2);
+        nbid[half] = qrow[half] < rows ? ((p0 + qrow[half] + 1) / idx_block) : 0LL;
+        const float* qp = idx_q + (size_t) (qrow[half] < rows ? qrow[half] : 0) * IDX_HEADS * IDX_DIM +
+                          (size_t) (r & 3) * IDX_DIM;
+#pragma unroll
+        for (int k = 0; k < IDX_DIM / 16; ++k)
+#pragma unroll
+            for (int col = 0; col < 2; ++col) {
+                float2 v = make_float2(0.f, 0.f);
+                if (qrow[half] < rows) v = *reinterpret_cast<const float2*>(qp + k * 16 + lid * 2 + col * 8);
+                qa[k][half + 2 * col] = bf2_cvt(v.x, v.y);
+            }
+    }
+
+    constexpr int PF = (BF_NB * IDX_DIM / 8) / 256;
+    auto issue_cp = [&](int buf, int64_t b0) {
+        uint16_t* dst = ksm + buf * BF_NB * BF_KS;
+#pragma unroll
+        for (int i = 0; i < PF; ++i) {
+            const int e = i * 256 + t;
+            const int row = e / (IDX_DIM / 8);
+            const int c = (e % (IDX_DIM / 8)) * 8;
+            cp_async16_sel(dst + row * BF_KS + c, idx_pool + (size_t) (b0 + row) * IDX_DIM + c, b0 + row < hi);
+        }
+        cp_async_commit_sel();
+    };
+
+    if (first < hi) {
+        issue_cp(0, first);
+        cp_async_wait_sel<0>();
+    }
+    __syncthreads();
+
+    int buf = 0;
+    for (int64_t b0 = first; b0 < max_blocks; b0 += stride) {
+        if (b0 >= hi) {
+            const int nb_here = (int) min((int64_t) BF_NB, (int64_t) max_blocks - b0);
+            const int q_cnt = q_end - q0;
+            for (int e = t; e < q_cnt * nb_here; e += 256) {
+                const int qr = e / nb_here;
+                const int bc = e - qr * nb_here;
+                score[(size_t) (q0 + qr) * score_stride + b0 + bc] = NEG;
+            }
+            continue;
+        }
+        const bool more = (b0 + stride < hi);
+        if (more) issue_cp(1 - buf, b0 + stride);
+        const uint16_t* keys = ksm + buf * BF_NB * BF_KS;
+        float acc[BF_NB / 8][4];
+#pragma unroll
+        for (int n = 0; n < BF_NB / 8; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
+#pragma unroll
+        for (int k = 0; k < IDX_DIM / 16; ++k) {
+#pragma unroll
+            for (int ng = 0; ng < BF_NB / 16; ++ng) {
+                const int m_id = lane >> 3, r_id = lane & 7;
+                const uint32_t addr = static_cast<uint32_t>(
+                    __cvta_generic_to_shared(keys + (ng * 16 + (m_id >> 1) * 8 + r_id) * BF_KS + k * 16 + (m_id & 1) * 8));
+                uint32_t b0r, b1r, b2r, b3r;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(b0r), "=r"(b1r), "=r"(b2r), "=r"(b3r)
+                             : "r"(addr));
+                mma_bf16_sel(acc[ng * 2 + 0], qa[k], b0r, b1r);
+                mma_bf16_sel(acc[ng * 2 + 1], qa[k], b2r, b3r);
+            }
+        }
+#pragma unroll
+        for (int n = 0; n < BF_NB / 8; ++n) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float v = fmaxf(acc[n][j], 0.f);
+                v += __shfl_xor_sync(0xffffffffu, v, 4);
+                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                const int half = j >> 1;
+                const int64_t b = b0 + n * 8 + lid * 2 + (j & 1);
+                if ((gid & 3) == 0 && qrow[half] < rows && b < max_blocks) {
+                    score[(size_t) qrow[half] * score_stride + b] = (b < nbid[half]) ? (v * inv_sqrt_d) : NEG;
+                }
+            }
+        }
+        if (more) cp_async_wait_sel<0>();
+        __syncthreads();
+        buf = 1 - buf;
+    }
+#endif
+}
+
+// BF16 idx_pool decode/verify TC scorer for rows 1..8 (MTP window, CUDA Graph safe).
+// Templated on N_MT (1 for rows <= 4, 2 for rows 5..8); stores quantized Q in SMEM to keep 0 stack spills.
+template <int N_MT>
+__global__ void __launch_bounds__(256, 2)
+block_scores_tc_dec_bf16_kernel(const float* __restrict__ idx_q, const uint16_t* __restrict__ idx_pool,
+                                float* __restrict__ score, int score_stride, int max_blocks,
+                                int idx_block, long long pos, const long long* __restrict__ at, int rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    pdl_trigger();
+    pdl_wait();
+    extern __shared__ __align__(16) uint16_t smem_raw[];
+    uint16_t* ksm = smem_raw;                                   // [2][64][136] = 34,816 B
+    uint32_t* qsm = reinterpret_cast<uint32_t*>(smem_raw + 2 * BF_NB * BF_KS);   // [N_MT][8][32*4]?? No: per-lane regs = N_MT*16*128*2B
+    // Actually store plain BF16 [N_MT * 16][IDX_DIM + 8] = 4,352 B (N_MT=1) or 8,704 B (N_MT=2) => 43,520 B <= 48 KiB!
+    uint16_t* qbf = smem_raw + 2 * BF_NB * BF_KS;
+    (void) qsm;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
+    const long long p0 = at ? at[0] : pos;
+    const int64_t hi = min((int64_t) max_blocks, (int64_t) ((p0 + rows) / idx_block));
+    const int64_t first = (int64_t) blockIdx.x * BF_NB;
+    const int64_t stride = (int64_t) gridDim.x * BF_NB;
+    const float inv_sqrt_d = rsqrtf((float) IDX_DIM);
+    const float NEG = sel_neg_inf();
+
+    // Cooperatively load & convert Q rows [0, rows) * 4 heads * 128 floats -> qbf (BF16)
+    constexpr int Q_HEADS_TOT = N_MT * 16;
+    for (int e = t; e < Q_HEADS_TOT * (IDX_DIM / 4); e += 256) {
+        const int r = e / (IDX_DIM / 4);
+        const int c = (e % (IDX_DIM / 4)) * 4;
+        const int qr = r >> 2;
+        float4 v = (qr < rows)
+                       ? *reinterpret_cast<const float4*>(idx_q + (size_t) qr * IDX_HEADS * IDX_DIM +
+                                                          (size_t) (r & 3) * IDX_DIM + c)
+                       : make_float4(0.f, 0.f, 0.f, 0.f);
+        *reinterpret_cast<uint2*>(qbf + r * BF_KS + c) = make_uint2(bf2_cvt(v.x, v.y), bf2_cvt(v.z, v.w));
+    }
+
+    long long nbid[N_MT][2];
+    int qrow[N_MT][2];
+#pragma unroll
+    for (int mt = 0; mt < N_MT; ++mt) {
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int r = mt * 16 + gid + half * 8;
+            qrow[mt][half] = r >> 2;
+            nbid[mt][half] = qrow[mt][half] < rows ? ((p0 + qrow[mt][half] + 1) / idx_block) : 0LL;
+        }
+    }
+
+    constexpr int PF = (BF_NB * IDX_DIM / 8) / 256;
+    auto issue_cp = [&](int buf, int64_t b0) {
+        uint16_t* dst = ksm + buf * BF_NB * BF_KS;
+#pragma unroll
+        for (int i = 0; i < PF; ++i) {
+            const int e = i * 256 + t;
+            const int row = e / (IDX_DIM / 8);
+            const int c = (e % (IDX_DIM / 8)) * 8;
+            cp_async16_sel(dst + row * BF_KS + c, idx_pool + (size_t) (b0 + row) * IDX_DIM + c, b0 + row < hi);
+        }
+        cp_async_commit_sel();
+    };
+
+    if (first < hi) issue_cp(0, first);
+    __syncthreads();
+    if (first < hi) cp_async_wait_sel<0>();
+    __syncthreads();
+
+    int buf = 0;
+    for (int64_t b0 = first; b0 < max_blocks; b0 += stride) {
+        if (b0 >= hi) {
+            const int nb_here = (int) min((int64_t) BF_NB, (int64_t) max_blocks - b0);
+            for (int e = t; e < rows * nb_here; e += 256) {
+                const int qr = e / nb_here;
+                const int bc = e - qr * nb_here;
+                score[(size_t) qr * score_stride + b0 + bc] = NEG;
+            }
+            continue;
+        }
+        const bool more = (b0 + stride < hi);
+        if (more) issue_cp(1 - buf, b0 + stride);
+        const uint16_t* keys = ksm + buf * BF_NB * BF_KS;
+        float acc[N_MT][4];
+#pragma unroll
+        for (int mt = 0; mt < N_MT; ++mt) acc[mt][0] = acc[mt][1] = acc[mt][2] = acc[mt][3] = 0.f;
+#pragma unroll
+        for (int k = 0; k < IDX_DIM / 16; ++k) {
+            const uint16_t* kr = keys + (warp * 8 + gid) * BF_KS + k * 16 + lid * 2;
+            const uint32_t b_0 = *reinterpret_cast<const uint32_t*>(kr);
+            const uint32_t b_1 = *reinterpret_cast<const uint32_t*>(kr + 8);
+#pragma unroll
+            for (int mt = 0; mt < N_MT; ++mt) {
+                uint32_t a[4];
+                const uint16_t* qr0 = qbf + (mt * 16 + gid) * BF_KS + k * 16 + lid * 2;
+                const uint16_t* qr1 = qr0 + 8 * BF_KS;
+                a[0] = *reinterpret_cast<const uint32_t*>(qr0);
+                a[1] = *reinterpret_cast<const uint32_t*>(qr1);
+                a[2] = *reinterpret_cast<const uint32_t*>(qr0 + 8);
+                a[3] = *reinterpret_cast<const uint32_t*>(qr1 + 8);
+                mma_bf16_sel(acc[mt], a, b_0, b_1);
+            }
+        }
+#pragma unroll
+        for (int mt = 0; mt < N_MT; ++mt) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float v = fmaxf(acc[mt][j], 0.f);
+                v += __shfl_xor_sync(0xffffffffu, v, 4);
+                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                const int half = j >> 1;
+                const int64_t b = b0 + warp * 8 + lid * 2 + (j & 1);
+                if ((gid & 3) == 0 && qrow[mt][half] < rows && b < max_blocks) {
+                    score[(size_t) qrow[mt][half] * score_stride + b] = (b < nbid[mt][half]) ? (v * inv_sqrt_d) : NEG;
+                }
+            }
+        }
+        if (more) cp_async_wait_sel<0>();
         __syncthreads();
         buf = 1 - buf;
     }
@@ -1579,6 +1823,52 @@ bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, in
     block_scores_bf16_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, st>>>(
         idx_q, idx_pool, score, score_stride, max_blocks, idx_block, (long long) pos, at, rows);
     checked_launch("q4_qsa_score_v2_bf16");
+    return true;
+}
+
+bool q4_qsa_bf16_pool_supported() {
+    static const bool env_on = []() {
+        const char* s = std::getenv("STRATA_IDX_POOL_BF16");
+        return !(s && s[0] == '0');
+    }();
+    if (!env_on || select_v2_mode() <= 0) return false;
+    int dev = 0, major = 0, sms = 0;
+    return device_sm_info(dev, major, sms) && major >= 8;
+}
+
+bool q4_qsa_score_bf16_pool(const float* idx_q, const uint16_t* idx_pool_bf16, float* score, int score_stride,
+                            int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                            int64_t pos, int rows, void* stream, const long long* at) {
+    if (rows <= 0 || max_blocks <= 0) return false;
+    if (idx_dim != IDX_DIM || idx_heads != IDX_HEADS || idx_block <= 0) return false;
+    if (((reinterpret_cast<uintptr_t>(idx_q) | reinterpret_cast<uintptr_t>(idx_pool_bf16)) & 15u) != 0) return false;
+    int dev = 0, major = 0, sms = 0;
+    if (!device_sm_info(dev, major, sms) || major < 8) return false;
+    const cudaStream_t st = cs(stream);
+
+    if (rows <= 8) {
+        const int gx = std::max(1, std::min(2 * sms, (max_blocks + BF_NB - 1) / BF_NB));
+        if (rows <= 4) {
+            constexpr int DEC_SM1 = BF_SMEM + 16 * BF_KS * (int) sizeof(uint16_t);
+            launch_pdl(block_scores_tc_dec_bf16_kernel<1>, dim3((unsigned) gx), dim3(256), DEC_SM1, st,
+                       idx_q, idx_pool_bf16, score, score_stride, max_blocks, idx_block, (long long) pos, at, rows);
+        } else {
+            constexpr int DEC_SM2 = BF_SMEM + 32 * BF_KS * (int) sizeof(uint16_t);
+            launch_pdl(block_scores_tc_dec_bf16_kernel<2>, dim3((unsigned) gx), dim3(256), DEC_SM2, st,
+                       idx_q, idx_pool_bf16, score, score_stride, max_blocks, idx_block, (long long) pos, at, rows);
+        }
+        checked_launch("q4_qsa_score_bf16_pool_dec");
+        return true;
+    }
+
+    const int tiles = (rows + BF_QT - 1) / BF_QT;
+    const int stages = (max_blocks + BF_NB - 1) / BF_NB;
+    int stripes = (4 * sms + tiles - 1) / tiles;
+    if (stripes > std::max(1, stages / 8)) stripes = std::max(1, stages / 8);
+    if (stripes < 1) stripes = 1;
+    block_scores_bf16_pool_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, st>>>(
+        idx_q, idx_pool_bf16, score, score_stride, max_blocks, idx_block, (long long) pos, at, rows);
+    checked_launch("q4_qsa_score_bf16_pool");
     return true;
 }
 

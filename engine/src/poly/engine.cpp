@@ -10907,6 +10907,22 @@ void Engine::embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) 
         for (int t = 0; t < n; ++t) one(t);
 }
 
+void Engine::embed_rows_1s(const int32_t* tokens, int64_t pos, int n, float* rows) const {
+    for (int t = 0; t < n; ++t)
+        if ((tokens[t] < 0 || tokens[t] >= n_vocab_) && !image_at(pos + t))
+            throw std::runtime_error("a token id is outside the vocabulary");
+    const size_t e_row = (size_t) n_embd_;
+    const float scale = embed_scale();
+    const auto one = [&](int t) {
+        float* r = rows + (size_t) t * e_row;
+        if (!input(tokens[t], pos + t, r) && scale != 1.f)
+            for (size_t i = 0; i < e_row; ++i) r[i] *= scale;
+    };
+    if (n >= 64 && workers_) workers_->run(n, one);
+    else
+        for (int t = 0; t < n; ++t) one(t);
+}
+
 void Engine::dbg(const char* name, int il, const float* dev, int n) {
     if (!opt_.dump) return;
     std::vector<float> h((size_t) n);
@@ -21000,22 +21016,54 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
            "read");
         ck(cudaEventRecord((cudaEvent_t) ev_in_[p % 2], cs(rs_)), "read");
     };
-    for (int p = 0; p < n_packs; ++p) {
-        const Pack& pk = packs_[(size_t) p];
-        float* const rows = host ? home(p) : h_r_;
-        for (int c = pk.first; c < pk.first + pk.n; ++c) {
-            const Call& call = calls_[(size_t) c];
-            float* const at = rows + (size_t) (call.at - pk.at) * r_row;
-            if (pass_)
-                std::memcpy(at, pass_ + (size_t) (pos0 + call.at - pass_at_) * r_row, (size_t) call.m * r_bytes);
-            if (!pass_) {
-                if (call.seq != bound_) hold(call.seq);   // its pictures, none for a co-read
-                embed_rows(call.tok, call.pos, call.m, at);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    static const bool embed_1s_env = []() {
+        const char* s = std::getenv("STRATA_READ_EMBED_1S");
+        return !(s && s[0] == '0');
+    }();
+    const bool use_embed_1s = embed_1s_env && !host && !pass_ && streams() > 1 && xn_ && ev_in_[0] && ev_in_[1];
+#else
+    const bool use_embed_1s = false;
+#endif
+    if (use_embed_1s) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        const size_t slot_floats = (size_t) rows_ * e_row;
+        for (int p = 0; p < n_packs; ++p) {
+            const Pack& pk = packs_[(size_t) p];
+            const int s = p & 1;
+            if (p >= 2) ck(cudaEventSynchronize((cudaEvent_t) ev_in_[s]), "embed");
+            float* const h_dst = h_r_ + (size_t) s * slot_floats;
+            for (int c = pk.first; c < pk.first + pk.n; ++c) {
+                const Call& call = calls_[(size_t) c];
+                float* const at = h_dst + (size_t) (call.at - pk.at) * e_row;
+                if (call.seq != bound_) hold(call.seq);
+                embed_rows_1s(call.tok, call.pos, call.m, at);
             }
+            ck(cudaMemcpyAsync(xn_, h_dst, (size_t) pk.m * e_row * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
+               "embed");
+            ck(cudaEventRecord((cudaEvent_t) ev_in_[s], cs(st_)), "embed");
+            broadcast_streams_f32(xn_, half(p), pk.m, n_embd_, streams(), st_);
         }
-        if (host) continue;
-        ck(cudaMemcpyAsync(half(p), h_r_, (size_t) pk.m * r_bytes, cudaMemcpyHostToDevice, cs(st_)), "embed");
-        sync_st("embed");   // h_r_ is filled again
+        sync_st("embed");
+#endif
+    } else {
+        for (int p = 0; p < n_packs; ++p) {
+            const Pack& pk = packs_[(size_t) p];
+            float* const rows = host ? home(p) : h_r_;
+            for (int c = pk.first; c < pk.first + pk.n; ++c) {
+                const Call& call = calls_[(size_t) c];
+                float* const at = rows + (size_t) (call.at - pk.at) * r_row;
+                if (pass_)
+                    std::memcpy(at, pass_ + (size_t) (pos0 + call.at - pass_at_) * r_row, (size_t) call.m * r_bytes);
+                if (!pass_) {
+                    if (call.seq != bound_) hold(call.seq);   // its pictures, none for a co-read
+                    embed_rows(call.tok, call.pos, call.m, at);
+                }
+            }
+            if (host) continue;
+            ck(cudaMemcpyAsync(half(p), h_r_, (size_t) pk.m * r_bytes, cudaMemcpyHostToDevice, cs(st_)), "embed");
+            sync_st("embed");   // h_r_ is filled again
+        }
     }
     if (bound_ != lead) hold(lead);
     if (host) {
