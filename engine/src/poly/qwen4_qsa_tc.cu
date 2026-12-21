@@ -142,6 +142,20 @@ constexpr int NV4_SCALE_BYTES = TILE * 32;                          // 16 decode
 constexpr int NVFP4_TILE_BYTES = NV4_RAW_BYTES + NV4_SCALE_BYTES;   // 2816 B
 constexpr int NV4_RAW_OFF = 0;
 constexpr int NV4_SCALE_OFF = NV4_RAW_BYTES;
+// Pre-Blackwell split swizzled NVFP4 layout inside the exact same 2816 B stage:
+//   [0..2047]    16 x 128 B packed E2M1 codes (swz16 XOR bank swizzle, zero div/mod, zero 4-way P*V conflicts)
+//   [2048..2559] 16 x 16 decoded FP16 scales (pre-multiplied by 2^7 = 128 for exact tiny-E2M1 * 2^-14 decode)
+//   [2560..2815] 16 x 16 B raw UE4M3 scales (cp.async staging)
+constexpr int NV4S_RAW_BYTES = TILE * 128;                          // 2048 B
+constexpr int NV4S_SC_DEC_OFF = NV4S_RAW_BYTES;                     // 2048
+constexpr int NV4S_SC_RAW_OFF = NV4S_RAW_BYTES + NV4_SCALE_BYTES;   // 2560
+static_assert(NV4S_SC_RAW_OFF + TILE * 16 == NVFP4_TILE_BYTES, "split nvfp4 stage size");
+
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+constexpr bool kNv4FastTiny = false;
+#else
+constexpr bool kNv4FastTiny = true;
+#endif
 
 constexpr int KV3_FP16 = 0;
 constexpr int KV3_Q8 = 1;
@@ -255,6 +269,22 @@ __device__ __forceinline__ __half2 poly_ue4m3x2_to_h2(uint32_t db) {
     const uint32_t clean = (b0 < 0x7Fu ? b0 : 0u) | ((b1 < 0x7Fu ? b1 : 0u) << 8);
     const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) clean, __NV_E4M3);
     return *reinterpret_cast<const __half2*>(&hr);
+}
+
+// Exact pre-Blackwell E2M1x8 -> FP16x2x4 scaled by 2^-14 (zero LUT, zero bit error across all 2032 E2M1 x UE4M3 pairs
+// when paired with sc * 2^7 and Q/P * 2^7; UE4M3 max 448 * 128 = 57344 <= 65504, min subnormal 2^-9 * 128 = 0.25).
+__device__ __forceinline__ void poly_e2m1x8_tiny_parts(uint32_t w, uint32_t& t_lo, uint32_t& t_hi) {
+    t_lo = ((w & 0x07070707u) << 1) | ((w & 0x08080808u) << 4);
+    t_hi = ((w & 0x70707070u) >> 3) | (w & 0x80808080u);
+}
+
+__device__ __forceinline__ void poly_e2m1x8_tiny_f16x2(uint32_t w, uint32_t (&d)[4]) {
+    uint32_t t_lo, t_hi;
+    poly_e2m1x8_tiny_parts(w, t_lo, t_hi);
+    d[0] = __byte_perm(t_lo, t_hi, 0x4000u) & 0xFF00FF00u;
+    d[1] = __byte_perm(t_lo, t_hi, 0x5111u) & 0xFF00FF00u;
+    d[2] = __byte_perm(t_lo, t_hi, 0x6222u) & 0xFF00FF00u;
+    d[3] = __byte_perm(t_lo, t_hi, 0x7333u) & 0xFF00FF00u;
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -446,7 +476,8 @@ prompt_attn_warp_kernel(PromptV3Args a) {
     int qe = 0;
     if (qm > 0.0f) frexpf(qm, &qe);
     const float qup = ldexpf(1.0f, 14 - qe);
-    const float qdown = ldexpf(a.scale_log2, qe - 14);
+    // For kNv4FastTiny NVFP4, K_tiny * (ksc * 2^7) = K * ksc * 2^-7, so shift qdown exponent by +7 to cancel exactly.
+    const float qdown = ldexpf(a.scale_log2, (KIND == KV3_NVFP4 && kNv4FastTiny) ? (qe - 7) : (qe - 14));
 
     // Stage Q in SMEM: FP16 and unrotated NVFP4 use natural d order; Q8 uses q_position(d) for ldsm_x2 + widen_codes.
     for (int r = warp; r < 16; r += NWARP) {
@@ -504,30 +535,59 @@ prompt_attn_warp_kernel(PromptV3Args a) {
     };
 
     auto issue_nvfp4_raw = [&](long long r, const uint8_t* pool, unsigned char* dst) {
-        constexpr int PIECES = TILE * (NV4_ROWB / 16);   // 16 * 9 = 144 16-byte pieces
+        if constexpr (kNv4FastTiny) {
 #pragma unroll
-        for (int k = 0; k < (PIECES + 31) / 32; ++k) {
-            const int i = lane + 32 * k;
-            const int row = min(i, PIECES - 1) / (NV4_ROWB / 16);
-            const int pc = i % (NV4_ROWB / 16);
-            const long long rr = __shfl_sync(0xffffffffu, r, row);
-            if (i < PIECES) {
+            for (int k = 0; k < 4; ++k) {
+                const int i = lane + 32 * k;
+                const int row = i >> 3;
+                const int pc = i & 7;
+                const long long rr = __shfl_sync(0xffffffffu, r, row);
                 const bool ok = rr >= 0;
                 const size_t off = ok ? (((size_t) rr * n_kv + kvh) * NV4_ROWB + pc * 16) : 0;
-                cp_async_zfill<16>(dst + NV4_RAW_OFF + row * NV4_ROWB + pc * 16, pool + off, ok);
+                cp_async_zfill<16>(dst + swz16(row, 128, pc), pool + off, ok);
+            }
+            if (lane < 16) {
+                const bool ok = r >= 0;
+                const size_t soff = ok ? (((size_t) r * n_kv + kvh) * NV4_ROWB + 128) : 0;
+                cp_async_zfill<16>(dst + NV4S_SC_RAW_OFF + lane * 16, pool + soff, ok);
+            }
+        } else {
+            constexpr int PIECES = TILE * (NV4_ROWB / 16);   // 16 * 9 = 144 16-byte pieces
+#pragma unroll
+            for (int k = 0; k < (PIECES + 31) / 32; ++k) {
+                const int i = lane + 32 * k;
+                const int row = min(i, PIECES - 1) / (NV4_ROWB / 16);
+                const int pc = i % (NV4_ROWB / 16);
+                const long long rr = __shfl_sync(0xffffffffu, r, row);
+                if (i < PIECES) {
+                    const bool ok = rr >= 0;
+                    const size_t off = ok ? (((size_t) rr * n_kv + kvh) * NV4_ROWB + pc * 16) : 0;
+                    cp_async_zfill<16>(dst + NV4_RAW_OFF + row * NV4_ROWB + pc * 16, pool + off, ok);
+                }
             }
         }
     };
 
     // PolyStrata NVFP4-G16: bytes [128..143] of each 144-byte row are the 16 contiguous UE4M3 scales.
     auto decode_nvfp4_scales = [&](unsigned char* dst) {
-        const uint16_t* const raw16 = reinterpret_cast<const uint16_t*>(dst + NV4_RAW_OFF);
+        if constexpr (kNv4FastTiny) {
+            const uint16_t* const raw16 = reinterpret_cast<const uint16_t*>(dst + NV4S_SC_RAW_OFF);
+            __half2* const out = reinterpret_cast<__half2*>(dst + NV4S_SC_DEC_OFF);
+            const __half2 sc_boost = __float2half2_rn(128.0f);
 #pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            const int item = lane + 32 * it;
-            const int row = item >> 3, p = item & 7;
-            const uint32_t db = raw16[row * (NV4_ROWB / 2) + 64 + p];
-            *reinterpret_cast<__half2*>(dst + NV4_SCALE_OFF + row * 32 + 4 * p) = poly_ue4m3x2_to_h2(db);
+            for (int it = 0; it < 4; ++it) {
+                const int item = lane + 32 * it;
+                out[item] = __hmul2(poly_ue4m3x2_to_h2(raw16[item]), sc_boost);
+            }
+        } else {
+            const uint16_t* const raw16 = reinterpret_cast<const uint16_t*>(dst + NV4_RAW_OFF);
+#pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int item = lane + 32 * it;
+                const int row = item >> 3, p = item & 7;
+                *reinterpret_cast<__half2*>(dst + NV4_SCALE_OFF + row * 32 + 4 * p) =
+                    poly_ue4m3x2_to_h2(raw16[row * (NV4_ROWB / 2) + 64 + p]);
+            }
         }
         __syncwarp();
     };
@@ -568,7 +628,7 @@ prompt_attn_warp_kernel(PromptV3Args a) {
         const int tile = warp + j * NWARP;
         const unsigned char* k_s = stg;
         const unsigned char* v_s = stg + VOFF;
-        constexpr int SCOFF = (KIND == KV3_NVFP4) ? NV4_SCALE_OFF : TILE * KROW;
+        constexpr int SCOFF = (KIND == KV3_NVFP4) ? (kNv4FastTiny ? NV4S_SC_DEC_OFF : NV4_SCALE_OFF) : TILE * KROW;
         const __half* ksc = (KIND == KV3_FP16) ? nullptr : reinterpret_cast<const __half*>(k_s + SCOFF);
         const __half* vsc = (KIND == KV3_FP16) ? nullptr : reinterpret_cast<const __half*>(v_s + SCOFF);
 
@@ -618,6 +678,35 @@ prompt_attn_warp_kernel(PromptV3Args a) {
                     score[nt][2] = fmaf(ks0, acc[nt][2], score[nt][2]);
                     score[nt][3] = fmaf(ks1, acc[nt][3], score[nt][3]);
                 }
+            }
+        } else if constexpr (kNv4FastTiny) {
+            // Pre-Blackwell swz16 + u32 broadcast + exact tiny-E2M1 (x 2^-14) paired with sc * 2^7 and qdown * 2^7.
+            const int k_row = gid;
+            const uint32_t sel_p = 0x0040u + 0x0011u * (uint32_t) lid;
+#pragma unroll
+            for (int g = 0; g < 16; ++g) {
+                uint32_t qa[4];
+                ldsm_x4(qa, smem_addr(S.q + swz16(a_row, QROW, 2 * g + (a_mat >> 1))));
+                const int pc = g >> 1, ho = (g & 1) * 8;
+                const uint32_t* const r0p = reinterpret_cast<const uint32_t*>(k_s + swz16(k_row, 128, pc) + ho);
+                const uint32_t* const r1p = reinterpret_cast<const uint32_t*>(k_s + swz16(k_row + 8, 128, pc) + ho);
+                const uint32_t p0 = __byte_perm(r0p[0], r0p[1], sel_p);
+                const uint32_t p1 = __byte_perm(r1p[0], r1p[1], sel_p);
+                const uint32_t w = __byte_perm(p0, p1, 0x5410u);
+                uint32_t d[4];
+                poly_e2m1x8_tiny_f16x2(w, d);
+                const __half2 sc0 = __half2half2(ksc[k_row * 16 + g]);
+                const __half2 sc1 = __half2half2(ksc[(k_row + 8) * 16 + g]);
+                const __half2 h00 = __hmul2(*reinterpret_cast<const __half2*>(&d[0]), sc0);
+                const __half2 h01 = __hmul2(*reinterpret_cast<const __half2*>(&d[1]), sc0);
+                const __half2 h10 = __hmul2(*reinterpret_cast<const __half2*>(&d[2]), sc1);
+                const __half2 h11 = __hmul2(*reinterpret_cast<const __half2*>(&d[3]), sc1);
+                const uint32_t b0[2] = {*reinterpret_cast<const uint32_t*>(&h00),
+                                        *reinterpret_cast<const uint32_t*>(&h01)};
+                const uint32_t b1[2] = {*reinterpret_cast<const uint32_t*>(&h10),
+                                        *reinterpret_cast<const uint32_t*>(&h11)};
+                mma16816(score[0], qa, b0);
+                mma16816(score[1], qa, b1);
             }
         } else {
             // Unrotated NVFP4-G16: contiguous-pair layout means byte 8*g + lid holds {2*lid, 2*lid+1} and
@@ -779,36 +868,66 @@ prompt_attn_warp_kernel(PromptV3Args a) {
             cp_async_wait<1>();
             __syncwarp();
             decode_nvfp4_scales(stg + VOFF);
+            const float pm = kNv4FastTiny ? 128.0f : 1.0f;
             uint32_t pa[4];
-            pa[0] = pack_h2(pr[0][0], pr[0][1]);
-            pa[1] = pack_h2(pr[0][2], pr[0][3]);
-            pa[2] = pack_h2(pr[1][0], pr[1][1]);
-            pa[3] = pack_h2(pr[1][2], pr[1][3]);
+            pa[0] = pack_h2(pr[0][0] * pm, pr[0][1] * pm);
+            pa[1] = pack_h2(pr[0][2] * pm, pr[0][3] * pm);
+            pa[2] = pack_h2(pr[1][0] * pm, pr[1][1] * pm);
+            pa[3] = pack_h2(pr[1][2] * pm, pr[1][3] * pm);
             const int key = 2 * lid;
+            if constexpr (kNv4FastTiny) {
 #pragma unroll
-            for (int g = 0; g < 16; ++g) {
-                const unsigned char* const vb = v_s + NV4_RAW_OFF + 8 * g + gid;
-                const uint32_t w = (uint32_t) vb[NV4_ROWB * key] | ((uint32_t) vb[NV4_ROWB * (key + 1)] << 8) |
-                                   ((uint32_t) vb[NV4_ROWB * (key + 8)] << 16) |
-                                   ((uint32_t) vb[NV4_ROWB * (key + 9)] << 24);
-                uint32_t d[4];
-                poly_e2m1x8_f16x2(w, d);
-                const __half2 s01 = __halves2half2(vsc[key * 16 + g], vsc[(key + 1) * 16 + g]);
-                const __half2 s89 = __halves2half2(vsc[(key + 8) * 16 + g], vsc[(key + 9) * 16 + g]);
-                const uint32_t pe0 = __byte_perm(d[0], d[1], 0x5410u);
-                const uint32_t po0 = __byte_perm(d[0], d[1], 0x7632u);
-                const uint32_t pe1 = __byte_perm(d[2], d[3], 0x5410u);
-                const uint32_t po1 = __byte_perm(d[2], d[3], 0x7632u);
-                const __half2 ve0 = __hmul2(*reinterpret_cast<const __half2*>(&pe0), s01);
-                const __half2 vo0 = __hmul2(*reinterpret_cast<const __half2*>(&po0), s01);
-                const __half2 ve1 = __hmul2(*reinterpret_cast<const __half2*>(&pe1), s89);
-                const __half2 vo1 = __hmul2(*reinterpret_cast<const __half2*>(&po1), s89);
-                const uint32_t be[2] = {*reinterpret_cast<const uint32_t*>(&ve0),
-                                        *reinterpret_cast<const uint32_t*>(&ve1)};
-                const uint32_t bo[2] = {*reinterpret_cast<const uint32_t*>(&vo0),
-                                        *reinterpret_cast<const uint32_t*>(&vo1)};
-                mma16816(o[g][0], pa, be);
-                mma16816(o[g][1], pa, bo);
+                for (int g = 0; g < 16; ++g) {
+                    const int pc = g >> 1, ho = (g & 1) * 8 + gid;
+                    const uint32_t w = (uint32_t) v_s[swz16(key, 128, pc) + ho] |
+                                       ((uint32_t) v_s[swz16(key + 1, 128, pc) + ho] << 8) |
+                                       ((uint32_t) v_s[swz16(key + 8, 128, pc) + ho] << 16) |
+                                       ((uint32_t) v_s[swz16(key + 9, 128, pc) + ho] << 24);
+                    uint32_t t_lo, t_hi;
+                    poly_e2m1x8_tiny_parts(w, t_lo, t_hi);
+                    const uint32_t pe0 = __byte_perm(t_lo, 0u, 0x1404u);
+                    const uint32_t po0 = __byte_perm(t_hi, 0u, 0x1404u);
+                    const uint32_t pe1 = __byte_perm(t_lo, 0u, 0x3424u);
+                    const uint32_t po1 = __byte_perm(t_hi, 0u, 0x3424u);
+                    const __half2 s01 = __halves2half2(vsc[key * 16 + g], vsc[(key + 1) * 16 + g]);
+                    const __half2 s89 = __halves2half2(vsc[(key + 8) * 16 + g], vsc[(key + 9) * 16 + g]);
+                    const __half2 ve0 = __hmul2(*reinterpret_cast<const __half2*>(&pe0), s01);
+                    const __half2 vo0 = __hmul2(*reinterpret_cast<const __half2*>(&po0), s01);
+                    const __half2 ve1 = __hmul2(*reinterpret_cast<const __half2*>(&pe1), s89);
+                    const __half2 vo1 = __hmul2(*reinterpret_cast<const __half2*>(&po1), s89);
+                    const uint32_t be[2] = {*reinterpret_cast<const uint32_t*>(&ve0),
+                                            *reinterpret_cast<const uint32_t*>(&ve1)};
+                    const uint32_t bo[2] = {*reinterpret_cast<const uint32_t*>(&vo0),
+                                            *reinterpret_cast<const uint32_t*>(&vo1)};
+                    mma16816(o[g][0], pa, be);
+                    mma16816(o[g][1], pa, bo);
+                }
+            } else {
+#pragma unroll
+                for (int g = 0; g < 16; ++g) {
+                    const unsigned char* const vb = v_s + NV4_RAW_OFF + 8 * g + gid;
+                    const uint32_t w = (uint32_t) vb[NV4_ROWB * key] | ((uint32_t) vb[NV4_ROWB * (key + 1)] << 8) |
+                                       ((uint32_t) vb[NV4_ROWB * (key + 8)] << 16) |
+                                       ((uint32_t) vb[NV4_ROWB * (key + 9)] << 24);
+                    uint32_t d[4];
+                    poly_e2m1x8_f16x2(w, d);
+                    const __half2 s01 = __halves2half2(vsc[key * 16 + g], vsc[(key + 1) * 16 + g]);
+                    const __half2 s89 = __halves2half2(vsc[(key + 8) * 16 + g], vsc[(key + 9) * 16 + g]);
+                    const uint32_t pe0 = __byte_perm(d[0], d[1], 0x5410u);
+                    const uint32_t po0 = __byte_perm(d[0], d[1], 0x7632u);
+                    const uint32_t pe1 = __byte_perm(d[2], d[3], 0x5410u);
+                    const uint32_t po1 = __byte_perm(d[2], d[3], 0x7632u);
+                    const __half2 ve0 = __hmul2(*reinterpret_cast<const __half2*>(&pe0), s01);
+                    const __half2 vo0 = __hmul2(*reinterpret_cast<const __half2*>(&po0), s01);
+                    const __half2 ve1 = __hmul2(*reinterpret_cast<const __half2*>(&pe1), s89);
+                    const __half2 vo1 = __hmul2(*reinterpret_cast<const __half2*>(&po1), s89);
+                    const uint32_t be[2] = {*reinterpret_cast<const uint32_t*>(&ve0),
+                                            *reinterpret_cast<const uint32_t*>(&ve1)};
+                    const uint32_t bo[2] = {*reinterpret_cast<const uint32_t*>(&vo0),
+                                            *reinterpret_cast<const uint32_t*>(&vo1)};
+                    mma16816(o[g][0], pa, be);
+                    mma16816(o[g][1], pa, bo);
+                }
             }
         }
 

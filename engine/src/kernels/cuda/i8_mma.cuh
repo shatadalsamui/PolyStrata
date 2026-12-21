@@ -533,13 +533,66 @@ __global__ void __launch_bounds__(I8M_NT) i8m_quantize4_kernel(const float* __re
     }
 }
 
+__global__ void __launch_bounds__(256) i8m_build_tiles_kernel(const int32_t* __restrict__ bounds, int n_mats, int mt,
+                                                              uint32_t* __restrict__ tiles, int32_t* __restrict__ n_tiles,
+                                                              int max_tiles) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    __shared__ int32_t s_off[8];
+    __shared__ int32_t s_total;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    if (tid == 0) s_total = 0;
+    __syncthreads();
+    for (int base = 0; base < n_mats; base += 256) {
+        const int e = base + tid;
+        int cnt = 0;
+        if (e < n_mats) {
+            const int rows = bounds[e + 1] - bounds[e];
+            if (rows > 0) cnt = (rows + mt - 1) / mt;
+        }
+        int val = cnt;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int x = __shfl_up_sync(0xffffffffu, val, d);
+            if (lane >= d) val += x;
+        }
+        if (lane == 31) s_off[warp] = val;
+        __syncthreads();
+        if (warp == 0) {
+            int w = (lane < 8) ? s_off[lane] : 0;
+#pragma unroll
+            for (int d = 1; d < 8; d <<= 1) {
+                const int x = __shfl_up_sync(0xffffffffu, w, d);
+                if (lane >= d) w += x;
+            }
+            if (lane < 8) s_off[lane] = w;
+        }
+        __syncthreads();
+        const int w_base = (warp > 0) ? s_off[warp - 1] : 0;
+        const int out0 = s_total + w_base + val - cnt;
+        for (int c = 0; c < cnt; ++c) {
+            const int idx = out0 + c;
+            if (idx < max_tiles) tiles[idx] = (uint32_t) e | ((uint32_t) c << 16);
+        }
+        __syncthreads();
+        if (tid == 0) s_total += s_off[7];
+        __syncthreads();
+    }
+    if (tid == 0) *n_tiles = s_total < max_tiles ? s_total : max_tiles;
+#else
+    (void) bounds; (void) n_mats; (void) mt; (void) tiles; (void) n_tiles; (void) max_tiles;
+#endif
+}
+
 template <int T, int NJ, int WR, bool RAW>
 __global__ void __launch_bounds__(i8m_threads(T, NJ, WR)) i8m_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_bytes,
                                                                   int n_out, int K,
                                                     const uint8_t* __restrict__ X, const float* __restrict__ XD,
                                                     const float* __restrict__ XS, const int32_t* __restrict__ bounds, int ch_per_e,
                                                     const int32_t* __restrict__ ids, const int32_t* __restrict__ from,
-                                                    const long long* __restrict__ at, float* __restrict__ Y, long long ldy) {
+                                                    const long long* __restrict__ at, float* __restrict__ Y, long long ldy,
+                                                    const uint32_t* __restrict__ tiles = nullptr,
+                                                    const int32_t* __restrict__ n_tiles = nullptr) {
 #if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750) || I8M_HIP   // (a pass for an older card compiles this empty: the host asks i8m_arch_kernel / i8m_card first)
     using SM = I8mSmem<T, NJ, WR, RAW>;
     constexpr int MT = SM::MT, LDS = SM::LDS, LDB = SM::LDB, XQ = SM::XQ, XSTR = SM::XSTR;
@@ -566,7 +619,16 @@ __global__ void __launch_bounds__(i8m_threads(T, NJ, WR)) i8m_kernel(const uint8
     int* const s_id = (int*) (smem + SM::o_id);              // [MT]: the row of Y, -1 past the last
     uint32_t* const s_raw = smem + SM::o_raw;                // RAW: [WR][RW]: a stage of the weight rows as stored
 
-    const int e = blockIdx.y / ch_per_e, ch = blockIdx.y % ch_per_e;
+    int e = 0, ch = 0;
+    if (tiles) {
+        if ((int) blockIdx.y >= *n_tiles) return;
+        const uint32_t pk = tiles[blockIdx.y];
+        e = (int) (pk & 0xFFFFu);
+        ch = (int) (pk >> 16);
+    } else {
+        e = blockIdx.y / ch_per_e;
+        ch = blockIdx.y % ch_per_e;
+    }
     const int c0 = bounds[e] + ch * MT, r1 = bounds[e + 1];
     if (c0 >= r1) return;
     const int ntok = min(MT, r1 - c0);
@@ -1399,10 +1461,46 @@ I8mCard i8m_card() {
 #endif
 }
 
+// Per-device scratch for compact non-empty tile lists (zero host sync, eliminates empty CTAs).
+struct I8mTileBuf {
+    uint32_t* tiles = nullptr;
+    int32_t* n_tiles = nullptr;
+    int cap = 0;
+};
+
+inline bool i8m_compact_buf(int dev, int need_cap, uint32_t*& tiles_out, int32_t*& ntiles_out) {
+#if defined(__HIPCC__)
+    (void) dev; (void) need_cap; (void) tiles_out; (void) ntiles_out;
+    return false;
+#else
+    static I8mTileBuf bufs[64];
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    I8mTileBuf& b = bufs[dev];
+    if (b.cap < need_cap) {
+        if (b.tiles) { cudaFree(b.tiles); b.tiles = nullptr; }
+        if (b.n_tiles) { cudaFree(b.n_tiles); b.n_tiles = nullptr; }
+        const int cap = std::max(need_cap, 4096);
+        if (cudaMalloc(&b.tiles, (size_t) cap * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&b.n_tiles, sizeof(int32_t)) != cudaSuccess) {
+            if (b.tiles) { cudaFree(b.tiles); b.tiles = nullptr; }
+            if (b.n_tiles) { cudaFree(b.n_tiles); b.n_tiles = nullptr; }
+            b.cap = 0;
+            return false;
+        }
+        b.cap = cap;
+    }
+    tiles_out = b.tiles;
+    ntiles_out = b.n_tiles;
+    return true;
+#endif
+}
+
 template <int T, int NJ, int WR, bool RAW>
 bool i8m_launch(int dev, dim3 grid, cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t row_bytes, int n_out, int K,
                 const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds, int ch, const int32_t* ids,
-                const int32_t* from, const long long* at, float* Y, long long ldy) {
+                const int32_t* from, const long long* at, float* Y, long long ldy,
+                const uint32_t* tiles = nullptr, const int32_t* n_tiles = nullptr) {
     constexpr size_t bytes = I8mSmem<T, NJ, WR, RAW>::bytes;
     static bool attr[64];   // the attribute belongs to a card (see gemm_iq_f16_grouped)
     if (!attr[dev]) {
@@ -1410,7 +1508,7 @@ bool i8m_launch(int dev, dim3 grid, cudaStream_t s, const uint8_t* W, size_t mat
         attr[dev] = true;
     }
     i8m_kernel<T, NJ, WR, RAW><<<grid, i8m_threads(T, NJ, WR), bytes, s>>>(W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, ch,
-                                                                       ids, from, at, Y, ldy);
+                                                                       ids, from, at, Y, ldy, tiles, n_tiles);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -1435,13 +1533,15 @@ size_t i8m_tile_bytes(int nj, int wr, bool raw) {
 template <int T>
 bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t row_bytes, int n_out, int K,
                      const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds, int n_mats, int max_rows,
-                     const int32_t* ids, const int32_t* from, const long long* at, float* Y, long long ldy) {
+                     const int32_t* ids, const int32_t* from, const long long* at, float* Y, long long ldy,
+                     int64_t total_rows = 0) {
     int nj = max_rows <= 16 ? 1 : max_rows <= 32 ? 2 : max_rows <= 64 ? 4 : 8;
     const int wr = i8m_rows(T, nj) == 128 && n_out >= 128 && i8m_tile_bytes<T>(8, 128, false) <= card.shared ? 128 : 64;
     // The raw stage: whole stages, no piece before the matrices' start, rows of whole pieces for a type read so; and as
     // many blocks a multiprocessor as without it (its shared memory took Qwen3.6's experts, 64 rows of activations, from
     // two blocks to one: 6% slower).  (The blocks a multiprocessor by shared memory, 1 KB of it the system's a block.)
     static const bool raw_on = [] { const char* v = std::getenv("STRATA_I8M_RAW"); return v == nullptr || v[0] != '0'; }();
+    static const bool compact_on = [] { const char* v = std::getenv("STRATA_I8M_COMPACT"); return v == nullptr || v[0] != '0'; }();
     const auto per_sm = [&](size_t b) { return card.shared_sm / (b + 1024); };
     // (Turing has no cp.async to copy it with, nor has HIP)
 #if defined(__HIPCC__)
@@ -1455,24 +1555,49 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
                      per_sm(i8m_tile_bytes<T>(nj, wr, true)) >= per_sm(i8m_tile_bytes<T>(nj, wr, false));
     while (nj > 1 && i8m_tile_bytes<T>(nj, wr, raw) > card.shared) nj /= 2;
     if (i8m_tile_bytes<T>(nj, wr, raw) > card.shared) return false;
-    const long long ch = (max_rows + 16 * nj - 1) / (16 * nj), gy = (long long) n_mats * ch;
+    const int mt = 16 * nj;
+    const long long ch = (max_rows + mt - 1) / mt, gy = (long long) n_mats * ch;
     // More blocks than the grid's y side holds (65,535): the matrices in runs of launches.  A row's product does not
     // depend on its launch, and the bounds are rows of the whole xq, so each run takes its matrices' bounds and places.
     if (gy > 65535) {
         const int per = (int) (65535 / ch);
         for (int m0 = 0; m0 < n_mats; m0 += per)
             if (!i8m_launch_type<T>(card, dev, s, at ? W : W + (size_t) m0 * mat_bytes, mat_bytes, row_bytes, n_out, K, X, XD, XS,
-                                    bounds + m0, n_mats - m0 < per ? n_mats - m0 : per, max_rows, ids, from, at ? at + m0 : nullptr, Y, ldy))
+                                    bounds + m0, n_mats - m0 < per ? n_mats - m0 : per, max_rows, ids, from, at ? at + m0 : nullptr, Y, ldy,
+                                    total_rows))
                 return false;
         return true;
     }
-    const dim3 grid((unsigned) ((n_out + wr - 1) / wr), (unsigned) gy);
+    // Compact non-empty tile list (zero host sync): when ch > 1 and total_rows bounds the sum of expert rows
+    // (from == nullptr), sum_e ceil(rows_e / mt) <= floor(total_rows / mt) + n_mats.
+    // Launching only that upper bound instead of n_mats * ch skips ~90% empty CTAs that cost ~1.5 ms/launch on sm_89.
+    const uint32_t* d_tiles = nullptr;
+    const int32_t* d_ntiles = nullptr;
+    long long launch_gy = gy;
+#if !defined(__HIPCC__)
+    if (compact_on && total_rows > 0 && ch > 1 && gy >= 512 && n_mats <= 65535 && ch <= 65535) {
+        const long long upper = std::min<long long>(gy, (total_rows / mt) + n_mats);
+        if (upper * 2 <= gy) {
+            uint32_t* tb = nullptr;
+            int32_t* nb = nullptr;
+            if (i8m_compact_buf(dev, (int) upper, tb, nb)) {
+                i8m_build_tiles_kernel<<<1, 256, 0, s>>>(bounds, n_mats, mt, tb, nb, (int) upper);
+                if (cudaGetLastError() == cudaSuccess) {
+                    d_tiles = tb;
+                    d_ntiles = nb;
+                    launch_gy = upper;
+                }
+            }
+        }
+    }
+#endif
+    const dim3 grid((unsigned) ((n_out + wr - 1) / wr), (unsigned) launch_gy);
 #define STRATA_I8M_GO(NJ_, WR_) \
     if (nj == NJ_ && wr == WR_) \
         return raw ? i8m_launch<T, NJ_, WR_, kRaw>(dev, grid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, \
-                                                                     bounds, (int) ch, ids, from, at, Y, ldy) \
+                                                                     bounds, (int) ch, ids, from, at, Y, ldy, d_tiles, d_ntiles) \
                    : i8m_launch<T, NJ_, WR_, false>(dev, grid, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, (int) ch, \
-                                                    ids, from, at, Y, ldy);
+                                                    ids, from, at, Y, ldy, d_tiles, d_ntiles);
     STRATA_I8M_TILES(STRATA_I8M_GO)
 #undef STRATA_I8M_GO
     return false;

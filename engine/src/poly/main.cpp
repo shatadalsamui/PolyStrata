@@ -1074,6 +1074,16 @@ struct Session {
         const int prefill_scope_n = (int) std::min<int64_t>(prefill_total, INT_MAX);
         Engine::PrefillScope prefill_scope(engine, prefill_scope_n);
         if (!pictures_any && co_read.empty()) engine.set_prompt_end_hint(n);
+        struct PlePrefGuard {
+            Engine& e;
+            bool on;
+            PlePrefGuard(Engine& eng, bool enable, const int32_t* p, int64_t len) : e(eng), on(enable) {
+                if (on) e.set_ple_prefetch_source(p, len);
+            }
+            ~PlePrefGuard() {
+                if (on) e.set_ple_prefetch_source(nullptr, 0);
+            }
+        } ple_pref_guard(engine, !pictures_any && co_read.empty() && n >= 16384, ids.data(), n);
         for (int64_t i = r.resume; i < n;) {
             if (stop.load()) {
                 r.finish = "cancel";

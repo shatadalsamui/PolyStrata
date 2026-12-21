@@ -15452,6 +15452,13 @@ void Engine::build_mirror() {
                 get(to, L.exp_gate + e * L.gu_stride, L.gu_bytes);
                 get(to + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
                 get(to + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
+#if defined(__linux__)
+                // Evict clean expert pages incrementally during the copy so the ~19 GiB expert read never crowds
+                // the ~11 GiB PLE table out of the Linux page cache on 48 GB hosts.
+                drop_file_cache(L.exp_gate + e * L.gu_stride, L.gu_bytes);
+                drop_file_cache(L.exp_up + e * L.u_stride, L.u_bytes);
+                drop_file_cache(L.exp_down + e * L.d_bytes, L.d_bytes);
+#endif
             }
             // portable: a worker has no card of its own (cudaSetDevice())
             if (m.registered && cudaHostRegister(m.base, m.bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) !=
@@ -16694,10 +16701,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const bool by_token = Mmq::reads_by_index(gt, n_embd_) && (!L.mixed() || Mmq::reads_by_index(ut, n_embd_));
     const int32_t* tok_of = by_token ? d_tok : nullptr;
     const int64_t q_rows = by_token ? n : rg;
-    const auto up_mul = [&](const uint8_t* w, size_t stride, int m, const int32_t* bounds, int64_t most) {
+    const auto up_mul = [&](const uint8_t* w, size_t stride, int m, const int32_t* bounds, int64_t most, int64_t b_rows = 0) {
         if (L.mixed())
             mmq_->mul(w + L.gu_bytes, ut, ff, n_embd_, stride, m, mqu_, bounds, iota_, q_rows, most, gu_ + ff, ff2, st_,
-                      tok_of);
+                      tok_of, b_rows);
     };
     // expert_tiles_ / metal_mul_at_: the cached experts' slots as offsets from the lowest one, for a launch a class (Mmq::mul_at())
     const uint8_t* slot0 = nullptr;
@@ -16753,8 +16760,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 #endif
     // the cached experts lie class after class in group_: a launch for each class with rows, over all of its experts
     const auto mul_at = [&](const uint8_t* w, int g0, int t, int64_t w_rows, int64_t w_cols, int m, const void* xq,
-                            const int32_t* ids, int64_t total, int most, float* dst, int64_t ld, const int32_t* from) {
-        mmq_->mul_at(w, d_slot_at_ + g0, t, w_rows, w_cols, m, xq, d_bounds + g0, ids, total, most, dst, ld, st_, from);
+                            const int32_t* ids, int64_t total, int most, float* dst, int64_t ld, const int32_t* from,
+                            int64_t b_rows = 0) {
+        mmq_->mul_at(w, d_slot_at_ + g0, t, w_rows, w_cols, m, xq, d_bounds + g0, ids, total, most, dst, ld, st_, from, b_rows);
     };
     const auto each_class_at = [&](auto&& launch) {
         for (int g0 = 0; g0 < n_cached;) {
@@ -16889,7 +16897,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 #endif
         if (by_at) {
             each_class_at([&](int g0, int m, int most) {
-                mul_at(slot0, g0, gt, gu_rows, n_embd_, m, mq_, iota_, q_rows, most, gu_, ff2, tok_of);
+                mul_at(slot0, g0, gt, gu_rows, n_embd_, m, mq_, iota_, q_rows, most, gu_, ff2, tok_of, rc);
             });
         } else {
             for (const Run& r : runs_) {
@@ -16901,8 +16909,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 }
 #endif
                 mmq_->mul(slot_of(r.j), gt, gu_rows, n_embd_, L.slot_bytes, r.m, mq_, d_cb + (size_t) r.c * cb_row + r.j,
-                          iota_, q_rows, r.most, gu_, ff2, st_, tok_of);
-                up_mul(slot_of(r.j), L.slot_bytes, r.m, d_cb + (size_t) r.c * cb_row + r.j, r.most);
+                          iota_, q_rows, r.most, gu_, ff2, st_, tok_of, rc);
+                up_mul(slot_of(r.j), L.slot_bytes, r.m, d_cb + (size_t) r.c * cb_row + r.j, r.most, rc);
             }
         }
         if (rc > 0 && !swi) {
@@ -17034,8 +17042,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 each_class([&](int k, int top) {
                     const int32_t* b =
                         n_tile == 1 ? d_bounds + g0 : d_tb + (size_t) k * tile_row + (size_t) (g0 - n_cached + r);
-                    mmq_->mul(sb, gt, gu_rows, n_embd_, step, m, mq_, b, iota_, q_rows, top, gu_, ff2, st_, tok_of);
-                    up_mul(sb, step, m, b, top);
+                    mmq_->mul(sb, gt, gu_rows, n_embd_, step, m, mq_, b, iota_, q_rows, top, gu_, ff2, st_, tok_of, rows);
+                    up_mul(sb, step, m, b, top, rows);
                 });
                 ExpertScales er = es;
                 if (er.ids) er.ids += r0;
@@ -17209,8 +17217,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             };
             each_class([&](int k, int top) {
                 const int32_t* b = n_tile == 1 ? d_bounds + g0 : d_tb + (size_t) k * tile_row + (size_t) (g0 - n_cached + r);
-                mmq_->mul(sb, gt, gu_rows, n_embd_, step, m, mq_, b, iota_, q_rows, top, gu_, ff2, st_, tok_of);
-                up_mul(sb, step, m, b, top);
+                mmq_->mul(sb, gt, gu_rows, n_embd_, step, m, mq_, b, iota_, q_rows, top, gu_, ff2, st_, tok_of, rows);
+                up_mul(sb, step, m, b, top, rows);
             });
             ExpertScales er = es;
             if (er.ids) er.ids += r0;

@@ -594,6 +594,12 @@ public:
     /// Optional hint from caller before a multi-chunk prompt read loop giving the total target prompt length,
     /// allowing sliding-window drafters (DFlash2/DMTP) to skip D2H/context work for tokens outside the final window.
     virtual void set_prompt_end_hint(int64_t end_pos) { (void) end_pos; }
+    /// Optional read-only pointer to the full prompt token IDs [0..total_len) for the duration of a multi-chunk
+    /// prompt read loop (cleared with (nullptr, 0) on scope exit). Allows Qwen4 to prefetch the next pass's PLE rows
+    /// on CPU while the GPU executes layers 2..39 of the current pass.
+    virtual void set_ple_prefetch_source(const int32_t* all_tokens, int64_t total_len) {
+        (void) all_tokens; (void) total_len;
+    }
 
     /// Whether the architecture reads pictures.
     virtual bool sees() const { return false; }

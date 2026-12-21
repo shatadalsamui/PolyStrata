@@ -94,6 +94,7 @@ protected:
     void on_read_done(int64_t pos0, int n) override;
     void on_end_read() override;
     void set_prompt_end_hint(int64_t end_pos) override { prompt_end_hint_ = end_pos; }
+    void set_ple_prefetch_source(const int32_t* all_tokens, int64_t total_len) override;
     void on_keep(int64_t pos0, int n) override;
     void on_keep_replay(bool active) override;
     void on_reset() override;
@@ -508,6 +509,8 @@ private:
     bool lin_mixed(const Dev* const* ws, float* const* ys, int count, int n);
     void start_ple_warmer();
     void stop_ple_warmer();
+    void stop_ple_prefetch();
+    void start_ple_prefetch(int64_t start_pos, int count);
     void store_ring(CacheSlot& S, int64_t pos, int n, const float* ks, const float* vs);
     void attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos, int n);
     void attn_stream_dense(CacheSlot& S, int slot_idx, int64_t pos, int n, const float* q, float* out);
@@ -641,6 +644,18 @@ private:
     std::atomic<bool> ple_warm_pause_{false};   ///< a short prompt is running: leave the IO/CPU to it
     std::thread ple_warmer_;
     std::unique_ptr<Workers> ple_workers_;   ///< PLE row-gather pool: faults the table at a higher queue depth
+    // Background mmap PLE pass prefetch: gathers the next 16K read pass's PLE rows while the GPU runs layers 2..39.
+    const int32_t* ple_pref_src_ = nullptr;
+    int64_t ple_pref_total_ = 0;
+    int ple_pref_seq_ = -1;
+    std::mutex ple_pref_mu_;
+    std::thread ple_pref_th_;
+    std::atomic<bool> ple_pref_stop_{false};
+    std::atomic<int> ple_pref_done_{0};   ///< rows filled so far in ple_pref_buf_ (monotonic release/acquire)
+    int64_t ple_pref_pos0_ = -1;
+    int ple_pref_n_ = 0;
+    std::vector<int32_t> ple_pref_toks_;
+    std::vector<float> ple_pref_buf_;
     int prev_b6_rows_ = -1;
 
     // Image rotary axes

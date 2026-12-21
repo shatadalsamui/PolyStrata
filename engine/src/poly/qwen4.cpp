@@ -3387,17 +3387,43 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
     };
     // Fault the rows through the PLE pool's width (see load_geometry): the gather is disk-time, and the pool's
     // queue depth is what sets the rate.  Falls back to the engine pool where no PLE pool was made.
-    Workers* const gather = ple_workers_ ? ple_workers_.get() : workers_.get();
-    if (n >= 4 && gather) gather->run(n, dequant_tok);
-    else for (int t = 0; t < n; ++t) dequant_tok(t);
+    const size_t bytes = (size_t) n * (size_t) ple_dim_ * sizeof(float);
+    bool pref_hit = false;
+#if !defined(STRATA_GPU_METAL)
+    if (!ple_direct_ && !rows_of_ && !tree_verify_ && upload_gpu && ple_pref_src_ && ple_pref_pos0_ >= 0 &&
+        ple_pref_seq_ == bound_ && pos_ >= ple_pref_pos0_ && pos_ + n <= ple_pref_pos0_ + ple_pref_n_) {
+        const int off = (int) (pos_ - ple_pref_pos0_);
+        const int need_done = off + n;
+        // Wait only until the rows for this chunk are filled (for passes 1..N this already finished during layers 2..39).
+        while (ple_pref_done_.load(std::memory_order_acquire) < need_done &&
+               !ple_pref_stop_.load(std::memory_order_relaxed)) {
+            std::this_thread::yield();
+        }
+        if (!ple_pref_stop_.load(std::memory_order_relaxed) &&
+            ple_pref_done_.load(std::memory_order_acquire) >= need_done &&
+            std::memcmp(ple_pref_toks_.data() + off, tokens, (size_t) n * sizeof(int32_t)) == 0) {
+            std::memcpy(emb_dst, ple_pref_buf_.data() + (size_t) off * (size_t) ple_dim_, bytes);
+            pref_hit = true;
+            // If this chunk finishes the prefetched pass, immediately launch the next pass behind layers 2..39.
+            if (off + n >= ple_pref_n_ && ple_pref_pos0_ + ple_pref_n_ < ple_pref_total_ - 1) {
+                const int64_t nxt = ple_pref_pos0_ + ple_pref_n_;
+                const int cnt = (int) std::min<int64_t>(16384, (ple_pref_total_ - 1) - nxt);
+                if (cnt >= kStageRows) start_ple_prefetch(nxt, cnt);
+            }
+        }
+    }
+#endif
+    if (!pref_hit) {
+        Workers* const gather = ple_workers_ ? ple_workers_.get() : workers_.get();
+        if (n >= 4 && gather) gather->run(n, dequant_tok);
+        else for (int t = 0; t < n; ++t) dequant_tok(t);
+    }
 
     if (direct_dst || !upload_gpu) {
         ple_inflight_ = false;
         ple_wait_needed_ = false;
         return;
     }
-
-    const size_t bytes = (size_t) n * (size_t) ple_dim_ * sizeof(float);
     if (n < kStageRows) {
         copy2(h_ple_emb_, ple_emb_, n * ple_dim_, nullptr, nullptr, 0, st_);
         ck(cudaEventRecord((cudaEvent_t) ev_ple_, cs(st_)), "ev_ple");
@@ -3979,7 +4005,126 @@ void Qwen4::start_ple_warmer() {
     });
 }
 
+void Qwen4::set_ple_prefetch_source(const int32_t* all_tokens, int64_t total_len) {
+    stop_ple_prefetch();
+    ple_pref_src_ = all_tokens;
+    ple_pref_total_ = total_len;
+    ple_pref_seq_ = bound_;
+    if (!all_tokens || total_len <= 0) return;
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PLE_PREFETCH");
+        return !(v && v[0] == '0');
+    }();
+    if (!on || !has_ple_ || !runs(ple_layer_) || ple_direct_ || ple_reader_ || !ple_table_) return;
+    // Kick off the first pass starting at the current position if it's a long read.
+    if (pos_ >= 0 && pos_ < total_len - 1) {
+        const int cnt = (int) std::min<int64_t>(16384, (total_len - 1) - pos_);
+        if (cnt >= kStageRows) start_ple_prefetch(pos_, cnt);
+    }
+}
+
+void Qwen4::stop_ple_prefetch() {
+    ple_pref_stop_.store(true, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(ple_pref_mu_);
+    if (ple_pref_th_.joinable()) ple_pref_th_.join();
+    ple_pref_pos0_ = -1;
+    ple_pref_n_ = 0;
+    ple_pref_done_.store(0, std::memory_order_release);
+}
+
+void Qwen4::start_ple_prefetch(int64_t start_pos, int count) {
+    if (!ple_pref_src_ || !has_ple_ || !runs(ple_layer_) || ple_direct_ || ple_reader_ || !ple_table_ || count <= 0)
+        return;
+    if (start_pos < 0 || start_pos + count > ple_pref_total_) return;
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PLE_PREFETCH");
+        return !(v && v[0] == '0');
+    }();
+    if (!on) return;
+    ple_pref_stop_.store(true, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(ple_pref_mu_);
+    if (ple_pref_th_.joinable()) ple_pref_th_.join();
+    ple_pref_stop_.store(false, std::memory_order_relaxed);
+    ple_pref_done_.store(0, std::memory_order_release);
+    ple_pref_pos0_ = start_pos;
+    ple_pref_n_ = count;
+    ple_pref_seq_ = bound_;
+    ple_pref_toks_.assign(ple_pref_src_ + start_pos, ple_pref_src_ + start_pos + count);
+    const size_t need_floats = (size_t) count * (size_t) ple_dim_;
+    if (ple_pref_buf_.size() < need_floats) ple_pref_buf_.resize(need_floats);
+    // Snapshot up to ple_ngram_ - 1 preceding tokens so the worker thread never touches ple_pref_src_ after return.
+    std::vector<int32_t> prev((size_t) (ple_ngram_ - 1), -1);
+    for (int s = 1; s < ple_ngram_; ++s) {
+        const int64_t pp = start_pos - s;
+        if (pp >= 0) prev[(size_t) (s - 1)] = ple_pref_src_[pp];
+    }
+    const uint8_t* table = ple_table_;
+    const size_t row_bytes = ple_row_bytes_;
+    const uint32_t ptype = ple_type_;
+    const int ng_max = ple_ngram_, per_gram = ple_per_gram_, n_heads = ple_n_heads_, hdim = ple_head_dim_;
+    const int pdim = ple_dim_, eos = ple_eos_;
+    const auto mult = ple_mult_;
+    const auto vocs = ple_vocab_sizes_;
+    const auto offs = ple_offsets_;
+    float* out_base = ple_pref_buf_.data();
+    const int32_t* tok_base = ple_pref_toks_.data();
+    ple_pref_th_ = std::thread([this, table, row_bytes, ptype, ng_max, per_gram, n_heads, hdim, pdim, eos,
+                                mult, vocs, offs, out_base, tok_base, prev = std::move(prev), count] {
+        constexpr int kSub = 256;
+        constexpr int kThreads = 8;
+        const int n_sub = (count + kSub - 1) / kSub;
+        std::vector<std::atomic<uint8_t>> finished((size_t) n_sub);
+        for (int i = 0; i < n_sub; ++i) finished[(size_t) i].store(0, std::memory_order_relaxed);
+        std::atomic<int> next_sub{0};
+        std::atomic<int> pub_sub{0};
+        std::mutex pub_mu;
+        auto worker = [&] {
+            while (!ple_pref_stop_.load(std::memory_order_relaxed)) {
+                const int idx = next_sub.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= n_sub) break;
+                const int lo = idx * kSub;
+                const int hi = std::min(count, lo + kSub);
+                for (int t = lo; t < hi && !ple_pref_stop_.load(std::memory_order_relaxed); ++t) {
+                    int64_t ctx[8];
+                    ctx[0] = (int64_t) tok_base[t];
+                    bool cut = false;
+                    for (int s = 1; s < ng_max; ++s) {
+                        const int32_t pt = cut ? -1 : (t - s >= 0 ? tok_base[t - s] : prev[(size_t) (s - 1 - t)]);
+                        cut = cut || pt < 0 || pt == eos;
+                        ctx[s] = cut ? (int64_t) eos : (int64_t) pt;
+                    }
+                    float* dst = out_base + (size_t) t * (size_t) pdim;
+                    for (int ng = 2; ng <= ng_max; ++ng) {
+                        uint64_t mixed = (uint64_t) ctx[0] * mult[0];
+                        for (int j = 1; j < ng; ++j) mixed ^= (uint64_t) ctx[j] * mult[(size_t) j];
+                        const int base = (ng - 2) * per_gram;
+                        for (int g = 0; g < per_gram; ++g) {
+                            const int h = base + g;
+                            const int64_t row = (int64_t) (mixed % vocs[(size_t) h] + offs[(size_t) h]);
+                            type_to_floats(ptype, table + (size_t) row * row_bytes,
+                                           dst + (size_t) h * (size_t) hdim, hdim);
+                        }
+                    }
+                }
+                finished[(size_t) idx].store(1, std::memory_order_release);
+                std::lock_guard<std::mutex> lk(pub_mu);
+                int p = pub_sub.load(std::memory_order_relaxed);
+                while (p < n_sub && finished[(size_t) p].load(std::memory_order_acquire)) ++p;
+                if (p > pub_sub.load(std::memory_order_relaxed)) {
+                    pub_sub.store(p, std::memory_order_relaxed);
+                    ple_pref_done_.store(std::min(count, p * kSub), std::memory_order_release);
+                }
+            }
+        };
+        std::vector<std::thread> ts;
+        ts.reserve(kThreads);
+        for (int i = 0; i < kThreads; ++i) ts.emplace_back(worker);
+        for (auto& th : ts) th.join();
+    });
+}
+
 void Qwen4::stop_ple_warmer() {
+    stop_ple_prefetch();
     ple_warm_stop_.store(true, std::memory_order_relaxed);
     if (ple_warmer_.joinable()) ple_warmer_.join();
 }
@@ -7535,6 +7680,7 @@ void Qwen4::restore_whole_from_host(int64_t pos) {
 
 void Qwen4::on_reset() {
     prompt_end_hint_ = -1;
+    stop_ple_prefetch();
     qsa_mc_clear();
     if (hostkv_on()) hk_clear_all();
     ple_ahead_reset();   // a read given up, or the decode window's: nothing of it is the next request's

@@ -78,7 +78,7 @@ void gemm_iq_i8_quantize(const float* x, const int32_t* ids, int64_t ld, int64_t
 
 bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int K, const void* xq, int64_t total_rows,
                         const int32_t* bounds, int n_mats, int max_rows, const int32_t* ids, float* Y, int64_t ldy, void* stream,
-                        const int32_t* from, const int64_t* at) {
+                        const int32_t* from, const int64_t* at, int64_t bounds_rows) {
     if (!gemm_iq_i8_takes(ty, K) || n_out <= 0 || n_mats <= 0 || max_rows <= 0 || total_rows <= 0) return false;
     const I8mCard card = i8m_card();
     int dev = 0;
@@ -88,11 +88,12 @@ bool gemm_iq_i8_grouped(int ty, const void* W, size_t mat_bytes, int n_out, int 
     const float* XD = (const float*) (X + (size_t) total_rows * (size_t) K);
     const float* XS = XD + (size_t) total_rows * (size_t) (K / 32);
     cudaStream_t s = (cudaStream_t) stream;
+    const int64_t br = bounds_rows > 0 ? bounds_rows : (from == nullptr ? total_rows : 0);
     switch (ty) {
 #define STRATA_I8M_CASE(T) \
         case T: \
             return i8m_launch_type<T>(card, dev, s, (const uint8_t*) W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats, max_rows, \
-                                      ids, from, (const long long*) at, Y, (long long) ldy);
+                                      ids, from, (const long long*) at, Y, (long long) ldy, br);
         STRATA_I8M_TYPES(STRATA_I8M_CASE)
 #undef STRATA_I8M_CASE
         default: return false;

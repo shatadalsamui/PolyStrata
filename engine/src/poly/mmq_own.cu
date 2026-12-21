@@ -367,7 +367,7 @@ Mmq::~Mmq() {
 
 void Mmq::mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, int n, const void* xq,
                  const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
-                 int64_t ld_dst, void* stream, const int32_t* from) {
+                 int64_t ld_dst, void* stream, const int32_t* from, int64_t bounds_rows) {
     if (n <= 0 || total_rows <= 0) return;
 #if STRATA_POLY_X2
     if (x2_rows(ggml_type, w_cols))
@@ -376,7 +376,7 @@ void Mmq::mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows
 #endif
     if (!int8_rows(ggml_type, w_cols) ||
         !kernels::gemm_iq_i8_grouped(ggml_type, w, 0, (int) w_rows, (int) w_cols, xq, total_rows, bounds, n, (int) max_rows,
-                                     ids, dst, ld_dst, stream, from, at))
+                                     ids, dst, ld_dst, stream, from, at, bounds_rows))
         throw std::runtime_error("strata-poly prompt product: the int8 kernel did not start for tensor type " +
                                  std::to_string(ggml_type) + " with [" + std::to_string(w_rows) + ", " +
                                  std::to_string(w_cols) + "] at offsets");
@@ -451,7 +451,7 @@ void Mmq::quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, 
 
 void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
               const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
-              int64_t ld_dst, void* stream, const int32_t* from) {
+              int64_t ld_dst, void* stream, const int32_t* from, int64_t bounds_rows) {
     if (n <= 0 || total_rows <= 0) return;
 #if STRATA_POLY_X2
     if (x2_rows(ggml_type, w_cols))
@@ -477,7 +477,7 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
     }
     if (int8_rows(ggml_type, w_cols)) {   // straight to dst's rows
         if (!kernels::gemm_iq_i8_grouped(ggml_type, w, stride, (int) w_rows, (int) w_cols, xq, total_rows, bounds, n,
-                                         (int) max_rows, ids, dst, ld_dst, stream, from))
+                                         (int) max_rows, ids, dst, ld_dst, stream, from, nullptr, bounds_rows))
             throw std::runtime_error("strata-poly prompt product: the int8 kernel did not start for tensor type " +
                                      std::to_string(ggml_type) + " with [" + std::to_string(w_rows) + ", " +
                                      std::to_string(w_cols) + "]");
