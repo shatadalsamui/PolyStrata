@@ -76,6 +76,13 @@ void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, voi
 /// for q4_gr_up_mean_tc; xn may be nullptr (not written).  xq optional; the same bits.
 void q4_gr_norm_rs_quant(float* r, const float* block_out, const float* prev_inject, const float* w_norm,
                          float* rs, float* xn, void* xq, int n_embd, int hc, int rows, float eps, void* stream);
+/// Fused q4_gr_[write_]norm_rs + prefill_q8 activation quantization: writes optional r (when block_out != nullptr),
+/// rs[rows * hc], int8 codes[rows, hc * n_embd], and coalesced FP32 scales[hc * (n_embd / 32)][sc_ld] directly from
+/// registers without writing or re-reading FP32 gr_xn_.  Requires n_embd <= 2048 and n_embd % 32 == 0.
+/// Tail rows [rows, sc_ld) in `scales` are left untouched (caller zeros if sc_ld > rows).
+void q4_gr_norm_rs_q8_planes(float* r, const float* block_out, const float* prev_inject, const float* w_norm,
+                             float* rs, int8_t* codes, float* scales, int64_t sc_ld,
+                             int n_embd, int hc, int rows, float eps, void* stream);
 /// The up projection (whole, BF16: wup [hc * n_embd][k]) and the gated stream mean (q4_gr_gate_mean_quant, with xn
 /// recomputed from r, rs and w_norm) in one kernel for a prompt batch (sm_80+ CUDA, hc 4): the gate is never written.
 /// lo: silu's rows in BF16 (the lo_bf16 of the silu calls above).  False, nothing launched, where it does not apply.

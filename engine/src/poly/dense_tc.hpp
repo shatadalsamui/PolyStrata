@@ -70,6 +70,19 @@ public:
     bool mul_q8_planes_multi(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
                              int n_seg, int n_in, const float* x, int n, void* stream);
 
+    /// Validates geometry and ensures q8_act_ (and q8_wscale_ when `need_wscale` is true) are allocated before a
+    /// fused producer writes directly into the quantized activation plane (codes + coalesced FP32 scales).
+    bool prepare_q8_act(int n, int n_in, const int* n_outs, int n_seg, bool need_wscale, void* stream,
+                        int8_t** codes_out, float** scales_out, int64_t* sc_ld_out) noexcept;
+
+    /// Runs 1..kMaxSegments q8_planes prefill GEMMs against the activation plane prepared by prepare_q8_act().
+    bool mul_q8_planes_prequant(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
+                                int n_seg, int n_in, int n, void* stream);
+
+    /// Runs 1..kMaxSegments raw Q8_0 prefill GEMMs against the activation plane prepared by prepare_q8_act().
+    bool mul_q8_0_prequant(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
+                           int n_seg, int n_in, int n, void* stream);
+
     /// A dense matrix of the model (at upload): reserve() sizes the scratch from the ones DenseTc may take.
     void note(int ggml_type, int n_in, int n_out) noexcept;
 

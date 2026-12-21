@@ -674,6 +674,78 @@ bool DenseTc::mul_prepared(void* blas, int ggml_type, const void* w, float scale
     return true;
 }
 
+bool DenseTc::prepare_q8_act(int n, int n_in, const int* n_outs, int n_seg, bool need_wscale, void* stream,
+                             int8_t** codes_out, float** scales_out, int64_t* sc_ld_out) noexcept {
+    if (!sm80_ || !enabled() || !prefill_q8::q8_tc_enabled()) return false;
+    if (!n_outs || !codes_out || !scales_out || !sc_ld_out || n_seg < 1 || n_seg > prefill_q8::kMaxSegments)
+        return false;
+    if (n < 32 || n_in < 64 || (n_in % 32) != 0) return false;
+
+    size_t total_sc = 0;
+    for (int i = 0; i < n_seg; ++i) {
+        if (n_outs[i] < 1) return false;
+        if (need_wscale) {
+            if (n_outs[i] < 32) return false;
+            total_sc = (total_sc + 15u) & ~size_t(15u);
+            total_sc += prefill_q8::scale_plane_bytes(n_outs[i], n_in);
+        }
+    }
+    const size_t need_act = prefill_q8::act_bytes(n, n_in);
+    if (!ensure_q8_act(need_act, stream)) return false;
+    if (need_wscale && !ensure_q8_wscale(total_sc, stream)) return false;
+    *codes_out = static_cast<int8_t*>(q8_act_);
+    *scales_out = prefill_q8::act_scales(q8_act_, n, n_in);
+    *sc_ld_out = prefill_q8::act_scale_ld(n);
+    return true;
+}
+
+bool DenseTc::mul_q8_0_prequant(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
+                                int n_seg, int n_in, int n, void* stream) {
+    if (!sm80_ || !enabled() || !prefill_q8::q8_tc_enabled()) return false;
+    if (!ws || !scales || !n_outs || !ys || n_seg < 1 || n_seg > prefill_q8::kMaxSegments) return false;
+    if (n < 32 || n_in < 64 || (n_in % 32) != 0) return false;
+
+    const size_t need_act = prefill_q8::act_bytes(n, n_in);
+    if (!q8_act_ || q8_act_bytes_ < need_act) return false;
+
+    prefill_q8::Q80Segment segs[prefill_q8::kMaxSegments];
+    for (int i = 0; i < n_seg; ++i) {
+        if (!ws[i] || !ys[i] || n_outs[i] < 1) return false;
+        segs[i] = {ws[i], n_outs[i], ys[i], n_outs[i], scales[i]};
+    }
+    prefill_q8::zero_act_scale_tail(n, n_in, q8_act_, stream);
+    return prefill_q8::gemm_q8_0_segmented(segs, n_seg, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
+}
+
+bool DenseTc::mul_q8_planes_prequant(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
+                                     int n_seg, int n_in, int n, void* stream) {
+    if (!sm80_ || !enabled() || !prefill_q8::q8_tc_enabled()) return false;
+    if (!ws || !scales || !n_outs || !ys || n_seg < 1 || n_seg > prefill_q8::kMaxSegments) return false;
+    if (n < 32 || n_in < 64 || (n_in % 32) != 0) return false;
+
+    size_t off[prefill_q8::kMaxSegments];
+    size_t total_sc = 0;
+    for (int i = 0; i < n_seg; ++i) {
+        if (!ws[i] || !ys[i] || n_outs[i] < 32) return false;
+        total_sc = (total_sc + 15u) & ~size_t(15u);
+        off[i] = total_sc;
+        total_sc += prefill_q8::scale_plane_bytes(n_outs[i], n_in);
+    }
+    const size_t need_act = prefill_q8::act_bytes(n, n_in);
+    if (!q8_act_ || q8_act_bytes_ < need_act || !q8_wscale_ || q8_wscale_bytes_ < total_sc) return false;
+
+    prefill_q8::zero_act_scale_tail(n, n_in, q8_act_, stream);
+    prefill_q8::Segment segs[prefill_q8::kMaxSegments];
+    uint8_t* sc_base = reinterpret_cast<uint8_t*>(q8_wscale_);
+    for (int i = 0; i < n_seg; ++i) {
+        uint16_t* sc_t = reinterpret_cast<uint16_t*>(sc_base + off[i]);
+        prefill_q8::transpose_scales(prefill_q8::q8_planes_scales(ws[i], n_outs[i], n_in),
+                                     n_outs[i], n_in, sc_t, stream);
+        segs[i] = {static_cast<const int8_t*>(ws[i]), n_outs[i], sc_t, ys[i], n_outs[i], scales[i]};
+    }
+    return prefill_q8::gemm_segmented(segs, n_seg, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
+}
+
 bool DenseTc::mul_q8_planes_multi(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
                                   int n_seg, int n_in, const float* x, int n, void* stream) {
     if (!sm80_ || !enabled() || !prefill_q8::q8_tc_enabled()) return false;

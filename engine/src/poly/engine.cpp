@@ -3307,25 +3307,43 @@ void* Engine::kv_alloc_lazy(size_t bytes, int per) {
 // kv_alloc_lazy()'s buffers hold rows for `end` (and a step ahead), like cover()'s without a ring.
 void Engine::cover_lazy(int64_t end) {
     if (kv_lazy_.empty()) return;
-    const int64_t rows = std::min<int64_t>(opt_.max_context, (end + kv_ahead() + kv_grow() - 1) / kv_grow() * kv_grow());
-    const auto size = [rows](const Kv& k) { return (size_t) ((rows + k.per - 1) / k.per) * k.bytes; };
-    size_t more = 0;
-    for (const Kv& k : kv_lazy_) {
+    auto calc_more = [&](int64_t r) {
+        size_t need = 0;
+        for (const Kv& k : kv_lazy_) {
+            const size_t sz = (size_t) ((r + k.per - 1) / k.per) * k.bytes;
 #ifdef STRATA_VMM_EQUAL_PIECES
-        const size_t piece = pool_on_ ? pg_
-                             : !vmm_equal_pieces()
-                                 ? grain_
-                                 : vmm_piece(k.reserved, k.pieces.empty() ? 0 : k.pieces.front().second, size(k),
-                                             (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, vmm_unit(grain_));
-        const size_t want = std::min(up_to(size(k), piece), k.reserved);
+            const size_t piece = pool_on_ ? pg_
+                                 : !vmm_equal_pieces()
+                                     ? grain_
+                                     : vmm_piece(k.reserved, k.pieces.empty() ? 0 : k.pieces.front().second, sz,
+                                                 (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, vmm_unit(grain_));
+            const size_t want = std::min(up_to(sz, piece), k.reserved);
 #else
-        const size_t want = std::min(up_to(size(k), pool_on_ ? pg_ : grain_), k.reserved);
+            const size_t want = std::min(up_to(sz, pool_on_ ? pg_ : grain_), k.reserved);
 #endif
-        if (want > k.mapped) more += want - k.mapped;
-    }
+            if (want > k.mapped) need += want - k.mapped;
+        }
+        return need;
+    };
+    int64_t rows = std::min<int64_t>(opt_.max_context, (end + kv_ahead() + kv_grow() - 1) / kv_grow() * kv_grow());
+    size_t more = calc_more(rows);
     if (more == 0) return;
-    if (!ensure_vram_for_kv(more, /*allow_reclaim=*/true))
-        throw KvFull("not enough VRAM to grow the indexer pool; existing rows are preserved");
+    if (!ensure_vram_for_kv(more, /*allow_reclaim=*/true)) {
+        // Under --kv-block-stage-above, drop the kv_ahead() overshoot before cutting early.
+        const int64_t tight_rows = std::min<int64_t>(opt_.max_context, (end + kv_grow() - 1) / kv_grow() * kv_grow());
+        if (kv_staged_ && !kv_demoted_ && !kv_promoting_ && tight_rows >= end && tight_rows < rows) {
+            const size_t tight_more = calc_more(tight_rows);
+            if (tight_more == 0 || ensure_vram_for_kv(tight_more, /*allow_reclaim=*/true)) {
+                rows = tight_rows;
+                more = tight_more;
+            } else {
+                throw KvFull("not enough VRAM to grow the indexer pool; existing rows are preserved");
+            }
+        } else {
+            throw KvFull("not enough VRAM to grow the indexer pool; existing rows are preserved");
+        }
+    }
+    const auto size = [rows](const Kv& k) { return (size_t) ((rows + k.per - 1) / k.per) * k.bytes; };
     try {
         for (Kv& k : kv_lazy_)
             vmm_map(k, size(k), (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, "the indexer pool");
@@ -3552,31 +3570,51 @@ void Engine::cover_rows(int64_t end) {
     cover_lazy(end);
     if (kv_.empty() || end <= kv_rows_) return;
     if (opt_.kv_resident > 0 && kv_rows_ >= opt_.kv_resident) return;
-    const int64_t rows = kv_rows_for(end);
-    const auto size = [rows](const Kv& k) { return (size_t) ((rows + k.per - 1) / k.per) * k.bytes; };
-    size_t more = 0;
-    for (const Kv& k : kv_) {
+    auto calc_more = [&](int64_t r) {
+        size_t need = 0;
+        for (const Kv& k : kv_) {
+            const size_t sz = (size_t) ((r + k.per - 1) / k.per) * k.bytes;
 #ifdef STRATA_VMM_EQUAL_PIECES
-        // what vmm_map() below maps: with equal pieces, whole pieces
-        const size_t piece = pool_on_ ? pg_
-                             : !vmm_equal_pieces()
-                                 ? grain_
-                                 : vmm_piece(k.reserved, k.pieces.empty() ? 0 : k.pieces.front().second, size(k),
-                                             (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, vmm_unit(grain_));
-        const size_t want = std::min(up_to(size(k), piece), k.reserved);
+            // what vmm_map() below maps: with equal pieces, whole pieces
+            const size_t piece = pool_on_ ? pg_
+                                 : !vmm_equal_pieces()
+                                     ? grain_
+                                     : vmm_piece(k.reserved, k.pieces.empty() ? 0 : k.pieces.front().second, sz,
+                                                 (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, vmm_unit(grain_));
+            const size_t want = std::min(up_to(sz, piece), k.reserved);
 #else
-        const size_t want = std::min(up_to(size(k), pool_on_ ? pg_ : grain_), k.reserved);
+            const size_t want = std::min(up_to(sz, pool_on_ ? pg_ : grain_), k.reserved);
 #endif
-        if (want > k.mapped) more += want - k.mapped;   // trim_card_kv() leaves a piece it cuts through
-    }
+            if (want > k.mapped) need += want - k.mapped;   // trim_card_kv() leaves a piece it cuts through
+        }
+        return need;
+    };
+    int64_t rows = kv_rows_for(end);
+    size_t more = calc_more(rows);
     if (more > 0 && !ensure_vram_for_kv(more, /*allow_reclaim=*/true)) {
-        char why[256];
-        std::snprintf(why, sizeof why,
-                      "not enough VRAM to grow the attention cache to %lld rows (%zu MiB more; the pool holds %zu MiB, the expert "
-                      "cache %zu MiB, the attention rows %zu MiB); existing rows are preserved",
-                      (long long) rows, more >> 20, vpool_bytes() >> 20, arena_.mapped >> 20, total_kv_mapped_bytes() >> 20);
-        throw KvFull(why);
+        // Under --kv-block-stage-above, drop the kv_ahead() overshoot before cutting early (e.g. 266240 -> 262144).
+        const int64_t cap = opt_.kv_resident > 0 ? std::min<int64_t>(opt_.max_context, opt_.kv_resident) : opt_.max_context;
+        const int64_t tight_rows = std::min<int64_t>(cap, (end + kv_grow() - 1) / kv_grow() * kv_grow());
+        bool ok_tight = false;
+        if (kv_staged_ && !kv_demoted_ && !kv_promoting_ && !(opt_.kv_resident > 0 && opt_.kv_block_cache > 0) &&
+            tight_rows >= end && tight_rows > kv_rows_ && tight_rows < rows) {
+            const size_t tight_more = calc_more(tight_rows);
+            if (tight_more == 0 || ensure_vram_for_kv(tight_more, /*allow_reclaim=*/true)) {
+                rows = tight_rows;
+                more = tight_more;
+                ok_tight = true;
+            }
+        }
+        if (!ok_tight) {
+            char why[256];
+            std::snprintf(why, sizeof why,
+                          "not enough VRAM to grow the attention cache to %lld rows (%zu MiB more; the pool holds %zu MiB, the expert "
+                          "cache %zu MiB, the attention rows %zu MiB); existing rows are preserved",
+                          (long long) rows, more >> 20, vpool_bytes() >> 20, arena_.mapped >> 20, total_kv_mapped_bytes() >> 20);
+            throw KvFull(why);
+        }
     }
+    const auto size = [rows](const Kv& k) { return (size_t) ((rows + k.per - 1) / k.per) * k.bytes; };
     // Map atomically across all KV tensors in pieces of kv_grow() rows; roll back on failure and throw KvFull.
     std::vector<size_t> prev_mapped;
     prev_mapped.reserve(kv_.size());
@@ -7466,7 +7504,7 @@ double Engine::probe_h2d_gbps() {
 #if defined(STRATA_GPU_METAL)
     return 0.0;
 #else
-    constexpr size_t kProbeBytes = size_t(16) << 20;
+    constexpr size_t kProbeBytes = size_t(32) << 20;
     void* h = nullptr;
     void* d = nullptr;
     if (cudaMallocHost(&h, kProbeBytes) != cudaSuccess) {
@@ -7480,8 +7518,8 @@ double Engine::probe_h2d_gbps() {
     }
     std::memset(h, 0, kProbeBytes);
     double best_gbps = 0.0;
-    // 1 warmup + 3 timed H2D bursts, take peak burst bandwidth (matches Basalt 6add595e).
-    for (int it = 0; it < 4; ++it) {
+    // 1 warmup + 4 timed 32 MiB H2D bursts, take peak burst bandwidth for stable swap sizing.
+    for (int it = 0; it < 5; ++it) {
         const Clock::time_point t0 = Clock::now();
         if (cudaMemcpyAsync(d, h, kProbeBytes, cudaMemcpyHostToDevice, cs(st_)) != cudaSuccess ||
             cudaStreamSynchronize(cs(st_)) != cudaSuccess) {

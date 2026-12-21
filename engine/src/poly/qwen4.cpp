@@ -66,6 +66,11 @@ bool hc_up_fused_switch() {
     static const bool on = [] { const char* e = std::getenv("STRATA_POLY_HC_UP_FUSED"); return e && e[0] == '1'; }();
     return on;
 }
+// Fused GR norm + prefill_q8 activation plane quantization (eliminates gr_xn_ write + read): default ON, =0 rolls back.
+bool gr_norm_q8p_switch() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_GR_NORM_Q8P"); return !(e && e[0] == '0'); }();
+    return on;
+}
 }  // namespace
 #endif
 
@@ -2809,7 +2814,7 @@ bool Qwen4::prepare_step_host_only(const int32_t* tokens, int n, const void** h_
 // ---- Fused Gated Residual ----
 
 void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
-                      const float* r_xn, const float* r_fused) {
+                      const float* r_xn, const float* r_fused, uint32_t prequant_type) {
     auto needs_q8 = [&](const Dev& d) {
 #if !defined(STRATA_GPU_METAL)
         return mat_uses_q8_1(d, n);
@@ -2877,12 +2882,51 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
     }
     if (!down_done) {
         if (w.down_inject.p) {
-            lin(w.down_inject, gr_xn_, gr_lo_inj_, n, q_first ? q8_ : nullptr);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+            if (prequant_type != 0 && dense_tc_) {
+                const void* wp = w.down_inject.p;
+                const float sc = w.down_inject.scale;
+                const int no = w.down_inject.n_out;
+                float* yp = gr_lo_inj_;
+                const bool ok = (prequant_type == prefill_q8::kTypeQ8Planes)
+                                    ? dense_tc_->mul_q8_planes_prequant(&wp, &sc, &no, &yp, 1, hc_dim_, n, st_)
+                                    : dense_tc_->mul_q8_0_prequant(&wp, &sc, &no, &yp, 1, hc_dim_, n, st_);
+                if (!ok) throw std::runtime_error("gr_finish: prequant Q8 GEMM failed for down_inject");
+            } else
+#else
+            (void) prequant_type;
+#endif
+            {
+                lin(w.down_inject, gr_xn_, gr_lo_inj_, n, q_first ? q8_ : nullptr);
+            }
             q4_gr_split_silu_quant(gr_lo_inj_, gr_lo_, lo_xq_buf, out_inj, hc_lr_, hc_, n, st_, r_fused ? gr_lob_ : nullptr);
         } else {
-            lin(w.down, gr_xn_, gr_lo_, n, q_first ? q8_ : nullptr);
-            if (w.inject.p && out_inj)
-                lin(w.inject, gr_xn_, out_inj, n, (q_first && needs_q8(w.inject)) ? q8_ : nullptr);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+            if (prequant_type != 0 && dense_tc_ && w.inject.p && out_inj) {
+                const void* wp[2] = {w.down.p, w.inject.p};
+                const float sc[2] = {w.down.scale, w.inject.scale};
+                const int no[2] = {w.down.n_out, w.inject.n_out};
+                float* yp[2] = {gr_lo_, out_inj};
+                const bool ok = (prequant_type == prefill_q8::kTypeQ8Planes)
+                                    ? dense_tc_->mul_q8_planes_prequant(wp, sc, no, yp, 2, hc_dim_, n, st_)
+                                    : dense_tc_->mul_q8_0_prequant(wp, sc, no, yp, 2, hc_dim_, n, st_);
+                if (!ok) throw std::runtime_error("gr_finish: prequant Q8 GEMM failed for down+inject");
+            } else if (prequant_type != 0 && dense_tc_) {
+                const void* wp = w.down.p;
+                const float sc = w.down.scale;
+                const int no = w.down.n_out;
+                float* yp = gr_lo_;
+                const bool ok = (prequant_type == prefill_q8::kTypeQ8Planes)
+                                    ? dense_tc_->mul_q8_planes_prequant(&wp, &sc, &no, &yp, 1, hc_dim_, n, st_)
+                                    : dense_tc_->mul_q8_0_prequant(&wp, &sc, &no, &yp, 1, hc_dim_, n, st_);
+                if (!ok) throw std::runtime_error("gr_finish: prequant Q8 GEMM failed for down");
+            } else
+#endif
+            {
+                lin(w.down, gr_xn_, gr_lo_, n, q_first ? q8_ : nullptr);
+                if (w.inject.p && out_inj)
+                    lin(w.inject, gr_xn_, out_inj, n, (q_first && needs_q8(w.inject)) ? q8_ : nullptr);
+            }
             q4_gr_silu_quant(gr_lo_, lo_xq_buf, hc_lr_, hc_, n, st_, r_fused ? gr_lob_ : nullptr);
         }
     }
@@ -3079,6 +3123,24 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     if (gr_up_fusable(w, n)) {
         float* r = const_cast<float*>(r_in);
+        const bool is_q8_or_planes =
+            w_first.p && (w_first.type == 8u || w_first.type == prefill_q8::kTypeQ8Planes);
+        if (gr_norm_q8p_switch() && dense_tc_ && !recording_ && !q_first && hc_ == 4 && n_embd_ <= 2048 &&
+            (n_embd_ % 32) == 0 && is_q8_or_planes &&
+            (w.down_inject.p || !w.inject.p || !out_inj || w.inject.type == w_first.type)) {
+            const int n_outs[2] = {w_first.n_out, (!w.down_inject.p && w.inject.p && out_inj) ? w.inject.n_out : 0};
+            const int n_seg = n_outs[1] > 0 ? 2 : 1;
+            const bool need_wscale = (w_first.type == prefill_q8::kTypeQ8Planes);
+            int8_t* codes = nullptr;
+            float* scales = nullptr;
+            int64_t sc_ld = 0;
+            if (dense_tc_->prepare_q8_act(n, hc_dim_, n_outs, n_seg, need_wscale, st_, &codes, &scales, &sc_ld)) {
+                q4_gr_norm_rs_q8_planes(r, nullptr, nullptr, fp(w.norm), gr_inv_, codes, scales, sc_ld,
+                                        n_embd_, hc_, n, rms_eps_, st_);
+                gr_finish(w, false, out_mixed, out_xq, out_inj, n, nullptr, r, w_first.type);
+                return;
+            }
+        }
         q4_gr_norm_rs_quant(r, nullptr, nullptr, fp(w.norm), gr_inv_, gr_xn_, q_first ? q8_ : nullptr, n_embd_, hc_, n,
                             rms_eps_, st_);
         gr_finish(w, q_first, out_mixed, out_xq, out_inj, n, nullptr, r);
@@ -3141,6 +3203,24 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     if (gr_up_fusable(w, n)) {
+        const bool is_q8_or_planes =
+            w_first.p && (w_first.type == 8u || w_first.type == prefill_q8::kTypeQ8Planes);
+        if (gr_norm_q8p_switch() && dense_tc_ && !recording_ && !q_first && hc_ == 4 && n_embd_ <= 2048 &&
+            (n_embd_ % 32) == 0 && is_q8_or_planes &&
+            (w.down_inject.p || !w.inject.p || !out_inj || w.inject.type == w_first.type)) {
+            const int n_outs[2] = {w_first.n_out, (!w.down_inject.p && w.inject.p && out_inj) ? w.inject.n_out : 0};
+            const int n_seg = n_outs[1] > 0 ? 2 : 1;
+            const bool need_wscale = (w_first.type == prefill_q8::kTypeQ8Planes);
+            int8_t* codes = nullptr;
+            float* scales = nullptr;
+            int64_t sc_ld = 0;
+            if (dense_tc_->prepare_q8_act(n, hc_dim_, n_outs, n_seg, need_wscale, st_, &codes, &scales, &sc_ld)) {
+                q4_gr_norm_rs_q8_planes(r_io, block_out, prev_inj, fp(w.norm), gr_inv_, codes, scales, sc_ld,
+                                        n_embd_, hc_, n, rms_eps_, st_);
+                gr_finish(w, false, out_mixed, out_xq, out_inj, n, nullptr, r_io, w_first.type);
+                return;
+            }
+        }
         q4_gr_norm_rs_quant(r_io, block_out, prev_inj, fp(w.norm), gr_inv_, gr_xn_, q_first ? q8_ : nullptr, n_embd_,
                             hc_, n, rms_eps_, st_);
         gr_finish(w, q_first, out_mixed, out_xq, out_inj, n, nullptr, r_io);

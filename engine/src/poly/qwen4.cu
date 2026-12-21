@@ -361,6 +361,75 @@ q4_gr_norm_kernel(float* r, const float* block_out,
     }
 }
 
+__device__ __forceinline__ int8_t q4_q8p_clamp(float v, float id) {
+    if (isnan(v)) return 0;
+    const float qf = fminf(fmaxf(rintf(v * id), -127.0f), 127.0f);
+    return static_cast<int8_t>(__float2int_rn(qf));
+}
+
+// Fused GR [write +] RMSNorm + prefill_q8 activation plane quantization (eliminates FP32 gr_xn_ write + read).
+// Each warp covers complete 32-element Q8 blocks (blk = warp, warp + 8, ...), matching q4_gr_norm_kernel's exact
+// per-thread index sequence (tid + 256 * k) for bit-exact r, rs, int8 codes, and FP32 block scales.
+template <bool WRITE_PREV>
+__global__ void __launch_bounds__(256)
+q4_gr_norm_rs_q8_planes_kernel(float* __restrict__ r, const float* __restrict__ block_out,
+                               const float* __restrict__ prev_inject, const float* __restrict__ w_norm,
+                               float* __restrict__ rs, int8_t* __restrict__ codes,
+                               float* __restrict__ scales, int64_t sc_ld,
+                               int n_embd, int hc, float eps) {
+    pdl_trigger();
+    pdl_wait();
+    __shared__ float part[8];
+    const int b = blockIdx.x;
+    const int t = b / hc;
+    const int c = b - t * hc;
+    const int tid = threadIdx.x;
+    const int lane = tid & (WARP - 1);
+    const int warp = tid >> 5;
+    const int nb_embd = n_embd >> 5;
+    const size_t row_off = (size_t) b * (size_t) n_embd;
+    const size_t w_off = (size_t) c * (size_t) n_embd;
+    float* r_row = r + row_off;
+    int8_t* code_row = codes + row_off;
+    const float* wn = w_norm + w_off;
+
+    float gw = 0.0f;
+    const float* bo = nullptr;
+    if constexpr (WRITE_PREV) {
+        gw = 2.0f * q4_sigmoid(prev_inject[(size_t) t * hc + c] / float(hc));
+        bo = block_out + (size_t) t * n_embd;
+    }
+
+    float cached[8];
+    float ss = 0.0f;
+    int k = 0;
+    for (int blk = warp; blk < nb_embd; blk += 8, ++k) {
+        const int i = (blk << 5) + lane;
+        float v = r_row[i];
+        if constexpr (WRITE_PREV) {
+            v = fmaf(bo[i], gw, v);
+            r_row[i] = v;
+        }
+        cached[k] = v;
+        ss = fmaf(v, v, ss);
+    }
+    const float total_ss = block_sum_256(ss, part);
+    const float inv = rsqrtf(total_ss / float(n_embd) + eps);
+    if (rs && tid == 0) rs[b] = inv;
+
+    const int64_t sc_col0 = static_cast<int64_t>(c * nb_embd);
+    k = 0;
+    for (int blk = warp; blk < nb_embd; blk += 8, ++k) {
+        const int i = (blk << 5) + lane;
+        const float xi = cached[k] * inv * __ldg(wn + i);
+        const float amax = warp_max(fabsf(xi));
+        const float d = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+        const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        code_row[i] = q4_q8p_clamp(xi, id);
+        if (lane == 0) scales[(sc_col0 + blk) * sc_ld + t] = d;
+    }
+}
+
 __global__ void __launch_bounds__(256)
 q4_gr_write_kernel(float* r, const float* block_out,
                    const float* inject, int n_embd, int hc) {
@@ -4134,6 +4203,24 @@ void q4_gr_norm_rs_quant(float* r, const float* block_out, const float* prev_inj
         launch_pdl(q4_gr_norm_kernel<false, false>, grid, block, 0, cs(stream), r, (const float*) nullptr,
                    (const float*) nullptr, w_norm, xn, (QB*) nullptr, n_embd, hc, eps, rs);
     launched("q4_gr_norm_rs_quant");
+}
+
+void q4_gr_norm_rs_q8_planes(float* r, const float* block_out, const float* prev_inject, const float* w_norm,
+                             float* rs, int8_t* codes, float* scales, int64_t sc_ld,
+                             int n_embd, int hc, int rows, float eps, void* stream) {
+    if (rows <= 0) return;
+    if (n_embd <= 0 || n_embd > 2048 || (n_embd % 32) != 0)
+        throw std::invalid_argument("q4_gr_norm_rs_q8_planes: requires 0 < n_embd <= 2048 and n_embd % 32 == 0");
+    if (!r || !w_norm || !codes || !scales || sc_ld < rows)
+        throw std::invalid_argument("q4_gr_norm_rs_q8_planes: invalid buffer or sc_ld");
+    const dim3 grid(rows * hc), block(256);
+    if (block_out)
+        launch_pdl(q4_gr_norm_rs_q8_planes_kernel<true>, grid, block, 0, cs(stream), r, block_out, prev_inject, w_norm,
+                   rs, codes, scales, sc_ld, n_embd, hc, eps);
+    else
+        launch_pdl(q4_gr_norm_rs_q8_planes_kernel<false>, grid, block, 0, cs(stream), r, (const float*) nullptr,
+                   (const float*) nullptr, w_norm, rs, codes, scales, sc_ld, n_embd, hc, eps);
+    launched("q4_gr_norm_rs_q8_planes");
 }
 
 void q4_gr_split_silu_quant(const float* lo_inj, float* lo, void* lo_xq, float* inject,

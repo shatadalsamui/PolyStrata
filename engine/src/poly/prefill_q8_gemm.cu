@@ -95,6 +95,7 @@ TileHint tile_hint() noexcept { return static_cast<TileHint>(g_tile_hint.load(st
 
 bool q8_tc_device_supported() noexcept { return false; }
 void quantize_f32(const float*, int64_t, int64_t, int64_t, void*, void*) {}
+void zero_act_scale_tail(int64_t, int64_t, void*, void*) {}
 void quantize_h16(const uint16_t*, bool, int64_t, int64_t, int64_t, void*, void*) {}
 void from_q8_0(const void*, int64_t, int64_t, int64_t, int8_t*, uint16_t*, void*) {}
 void transpose_scales(const uint16_t*, int64_t, int64_t, uint16_t*, void*) {}
@@ -1136,6 +1137,18 @@ void quantize_f32(const float* x, int64_t rows, int64_t cols, int64_t ld, void* 
             rows, nb, sc_ld, sc);
     }
     ck("quantize_f32");
+}
+
+void zero_act_scale_tail(int64_t rows, int64_t cols, void* act, void* stream) {
+    if (rows <= 0 || cols <= 0 || !act) return;
+    const int64_t sc_ld = act_scale_ld(rows);
+    if (sc_ld <= rows) return;
+    const int64_t nb = cols >> 5;
+    const int64_t n = nb * (sc_ld - rows);
+    float* sc = act_scales(act, rows, cols);
+    zero_scale_tail_kernel<float><<<static_cast<unsigned>((n + 255) / 256), 256, 0, cs(stream)>>>(
+        rows, nb, sc_ld, sc);
+    ck("zero_act_scale_tail");
 }
 
 void quantize_h16(const uint16_t* x, bool bf16, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream) {

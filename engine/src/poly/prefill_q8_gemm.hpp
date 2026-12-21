@@ -108,6 +108,9 @@ enum class Epilogue { Store = 0, Add = 1, StoreBF16 = 2 };
 /// zero-padded coalesced FP32 scales [cols / 32][act_scale_ld(rows)].
 void quantize_f32(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
 
+/// Zeros the padded tail rows [rows, act_scale_ld(rows)) of coalesced FP32 activation scales inside `act`.
+void zero_act_scale_tail(int64_t rows, int64_t cols, void* act, void* stream);
+
 /// Quantizes FP16 (`bf16 == false`) or BF16 (`bf16 == true`) activation rows into per-32 INT8 planes.
 void quantize_h16(const uint16_t* x, bool bf16, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
 
