@@ -17444,7 +17444,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     if (dxh) moe_sum_half(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
     else
 #endif
-        moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
+        if (n_cpu != 0 || !try_moe_sum_gr_write(dx_, d_w, il, n))
+            moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
     if (n_cpu > 0) moe_add(n);
     if (ahead && holds >= 0) {
         staged_.assign(group_.begin() + round_[(size_t) holds], group_.begin() + round_[(size_t) holds + 1]);

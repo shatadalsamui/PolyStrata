@@ -637,7 +637,9 @@ private:
     int ple_prepared_rows_ = 0;
     bool ple_inflight_ = false;
     bool ple_wait_needed_ = false;
+    bool try_moe_sum_gr_write(const float* dx, const float* d_w, int il, int n) override;
     bool gr_deferred_write_ = false;
+    bool gr_write_done_ = false;
     bool gr_deferred_moe_combine_ = false;
     int sh_gu_mode_ = 0;               // 0=none, 1=sh_q8_ ready (fused ids_gu_swiglu), 2=g_/u_ ready (lin_pair)
     bool all_layers_moe_combine_ok_ = false;

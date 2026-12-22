@@ -4121,6 +4121,74 @@ q4_mul_sigmoid_q8_1_kernel(const float* att, const float* qg, QB* q8, int head_d
     q8_put(q8 + (size_t) t * (size_t) (d_inner >> 5), idx, y);
 }
 
+// One warp per 32-element Q8 block: fuses attention output sigmoid gate with prefill_q8 activation plane quant.
+__global__ void __launch_bounds__(256)
+q4_mul_sigmoid_q8_planes_kernel(const float* __restrict__ att, const float* __restrict__ qg,
+                                int8_t* __restrict__ codes, float* __restrict__ scales, int64_t sc_ld,
+                                int head_dim, int n_head) {
+    pdl_trigger();
+    pdl_wait();
+    const int nb = (n_head * head_dim) >> 5;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int blk = blockIdx.x * 8 + warp;
+    if (blk >= nb) return;
+    const int t = blockIdx.y;
+    const int d_inner = n_head * head_dim;
+    const int idx = (blk << 5) + lane;
+    const int h = idx / head_dim;
+    const int d = idx - h * head_dim;
+    const size_t att_i = (size_t) t * (size_t) d_inner + (size_t) idx;
+    const size_t g_i = ((size_t) t * (size_t) n_head + (size_t) h) * (size_t) (2 * head_dim) + (size_t) head_dim + (size_t) d;
+    const float val = att[att_i] * q4_sigmoid(qg[g_i]);
+    const float amax = warp_max(fabsf(val));
+    const float d_sc = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+    const float id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    codes[att_i] = q4_q8p_clamp(val, id);
+    if (lane == 0) scales[(int64_t) blk * sc_ld + t] = d_sc;
+}
+
+// Fuses moe_sum_kernel (routed sum + shared expert fo_) directly into q4_gr_write_kernel (r_ scatter add),
+// eliminating the fo_[rows, n_embd] write and re-read between them. Exact same float summation order.
+template <int N_USED_FIXED>
+__global__ void __launch_bounds__(256)
+q4_moe_sum_gr_write_kernel(const float* __restrict__ x, const float* __restrict__ w,
+                           const float* __restrict__ fo, float* __restrict__ r,
+                           const float* __restrict__ inject, int n_embd, int n_used, int hc) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_embd) return;
+    const int t = blockIdx.y;
+    const int U = N_USED_FIXED > 0 ? N_USED_FIXED : n_used;
+    const size_t first = (size_t) t * (size_t) U;
+    float s = 0.0f;
+    if constexpr (N_USED_FIXED > 0) {
+#pragma unroll
+        for (int k = 0; k < N_USED_FIXED; ++k)
+            s += w[first + k] * x[(first + k) * (size_t) n_embd + (size_t) i];
+    } else {
+        for (int k = 0; k < n_used; ++k)
+            s += w[first + k] * x[(first + k) * (size_t) n_embd + (size_t) i];
+    }
+    const float val = fo[(size_t) t * (size_t) n_embd + (size_t) i] + s;
+    const float inv_hc = 1.0f / float(hc);
+    const size_t inj_base = (size_t) t * (size_t) hc;
+    const size_t r_base = inj_base * (size_t) n_embd + (size_t) i;
+    if (hc == 4) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float gw = 2.0f * q4_sigmoid(inject[inj_base + c] * 0.25f);
+            float* rp = r + r_base + (size_t) c * (size_t) n_embd;
+            *rp = fmaf(val, gw, *rp);
+        }
+    } else {
+        for (int c = 0; c < hc; ++c) {
+            const float gw = 2.0f * q4_sigmoid(inject[inj_base + c] * inv_hc);
+            float* rp = r + r_base + (size_t) c * (size_t) n_embd;
+            *rp = fmaf(val, gw, *rp);
+        }
+    }
+}
+
 }  // namespace
 
 #if !defined(STRATA_USE_HIP)
@@ -4221,6 +4289,31 @@ void q4_gr_norm_rs_q8_planes(float* r, const float* block_out, const float* prev
         launch_pdl(q4_gr_norm_rs_q8_planes_kernel<false>, grid, block, 0, cs(stream), r, (const float*) nullptr,
                    (const float*) nullptr, w_norm, rs, codes, scales, sc_ld, n_embd, hc, eps);
     launched("q4_gr_norm_rs_q8_planes");
+}
+
+void q4_mul_sigmoid_q8_planes(const float* att, const float* qg, int8_t* codes, float* scales, int64_t sc_ld,
+                              int head_dim, int n_head, int rows, void* stream) {
+    if (rows <= 0) return;
+    if (head_dim <= 0 || n_head <= 0 || ((n_head * head_dim) % 32) != 0 || !att || !qg || !codes || !scales ||
+        sc_ld < rows)
+        throw std::invalid_argument("q4_mul_sigmoid_q8_planes: invalid shape or buffer");
+    const int nb = (n_head * head_dim) >> 5;
+    launch_pdl(q4_mul_sigmoid_q8_planes_kernel, dim3((nb + 7) / 8, rows), dim3(256), 0, cs(stream),
+               att, qg, codes, scales, sc_ld, head_dim, n_head);
+    launched("q4_mul_sigmoid_q8_planes");
+}
+
+void q4_moe_sum_gr_write(const float* x, const float* w, const float* fo, float* r, const float* inject,
+                         int n_embd, int n_used, int hc, int rows, void* stream) {
+    if (rows <= 0) return;
+    if (n_embd <= 0 || n_used <= 0 || hc <= 0 || !x || !w || !fo || !r || !inject)
+        throw std::invalid_argument("q4_moe_sum_gr_write: invalid shape or buffer");
+    const dim3 grid((n_embd + 255) / 256, rows), block(256);
+    if (n_used == 8)
+        q4_moe_sum_gr_write_kernel<8><<<grid, block, 0, cs(stream)>>>(x, w, fo, r, inject, n_embd, 8, hc);
+    else
+        q4_moe_sum_gr_write_kernel<0><<<grid, block, 0, cs(stream)>>>(x, w, fo, r, inject, n_embd, n_used, hc);
+    launched("q4_moe_sum_gr_write");
 }
 
 void q4_gr_split_silu_quant(const float* lo_inj, float* lo, void* lo_xq, float* inject,

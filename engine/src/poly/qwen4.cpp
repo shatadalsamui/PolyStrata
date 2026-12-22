@@ -71,6 +71,21 @@ bool gr_norm_q8p_switch() {
     static const bool on = [] { const char* e = std::getenv("STRATA_GR_NORM_Q8P"); return !(e && e[0] == '0'); }();
     return on;
 }
+// Fused GDN out_norm + prefill_q8 act quant for B.wo (default ON, =0 rolls back).
+bool gdn_norm_q8p_switch() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_GDN_NORM_Q8P"); return !(e && e[0] == '0'); }();
+    return on;
+}
+// Fused QSA output gate + prefill_q8 act quant for B.wo (default ON, =0 rolls back).
+bool qsa_gate_q8p_switch() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_QSA_GATE_Q8P"); return !(e && e[0] == '0'); }();
+    return on;
+}
+// Fused moe_sum + q4_gr_write on prefill batches when n_cpu == 0 (default ON, =0 rolls back).
+bool moe_sum_gr_write_switch() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_MOE_SUM_GR_WRITE"); return !(e && e[0] == '0'); }();
+    return on;
+}
 }  // namespace
 #endif
 
@@ -2633,6 +2648,7 @@ void Qwen4::reset_call() {
     ple_wait_needed_ = false;
     gr_deferred_write_ = false;
     gr_deferred_moe_combine_ = false;
+    gr_write_done_ = false;
     sh_gu_mode_ = 0;
     df2_row_off_ = 0;
     df2_l36_ev_ready_ = false;
@@ -4528,6 +4544,29 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
         const float* a_src = B.beta_alpha.p ? (beta_alpha_ + v_heads_) : alpha_;
         const float* b_src = B.beta_alpha.p ? beta_alpha_ : beta_;
         const int ab_str = B.beta_alpha.p ? (2 * v_heads_) : v_heads_;
+        if (gdn_norm_q8p_switch() && dense_tc_ && n >= 32 && B.wo.p &&
+            (B.wo.type == prefill_q8::kTypeQ8Planes || B.wo.type == 8u) && B.wo.n_in == d_inner_) {
+            const int wo_out = B.wo.n_out;
+            const bool need_wscale = (B.wo.type == prefill_q8::kTypeQ8Planes);
+            int8_t* codes = nullptr;
+            float* scales = nullptr;
+            int64_t sc_ld = 0;
+            if (dense_tc_->prepare_q8_act(n, d_inner_, &wo_out, 1, need_wscale, st_, &codes, &scales, &sc_ld) &&
+                q4_gdn_prompt_fused_q8p(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
+                                        fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
+                                        codes, scales, sc_ld, alpha_, beta_, qkv_,
+                                        (size_t) buf_rows_ * (size_t) conv_dim_ * sizeof(float),
+                                        s_dim_, v_heads_, k_heads_, n, rms_eps_, true, st_)) {
+                const void* wp = B.wo.p;
+                const float sc = B.wo.scale;
+                float* yp = ao_;
+                const bool ok = need_wscale
+                                    ? dense_tc_->mul_q8_planes_prequant(&wp, &sc, &wo_out, &yp, 1, d_inner_, n, st_)
+                                    : dense_tc_->mul_q8_0_prequant(&wp, &sc, &wo_out, &yp, 1, d_inner_, n, st_);
+                if (!ok) throw std::runtime_error("gdn: prequant Q8 GEMM failed for B.wo");
+                return;
+            }
+        }
         if (q4_gdn_prompt_fused(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
                                 fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm), gated_,
                                 alpha_, beta_, qkv_, (size_t) buf_rows_ * (size_t) conv_dim_ * sizeof(float),
@@ -6257,6 +6296,30 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         q4_mul_sigmoid_q8_1(att_, qg_, q8_, head_dim_, n_head_, n, st_);
         lin(B.wo, att_, ao_, n, q8_);
     } else {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        if (qsa_gate_q8p_switch() && dense_tc_ && !recording_ && n >= 32 &&
+            ((n_head_ * head_dim_) % 32) == 0 && B.wo.p &&
+            (B.wo.type == prefill_q8::kTypeQ8Planes || B.wo.type == 8u) &&
+            B.wo.n_in == n_head_ * head_dim_) {
+            const int wo_in = n_head_ * head_dim_;
+            const int wo_out = B.wo.n_out;
+            const bool need_wscale = (B.wo.type == prefill_q8::kTypeQ8Planes);
+            int8_t* codes = nullptr;
+            float* scales = nullptr;
+            int64_t sc_ld = 0;
+            if (dense_tc_->prepare_q8_act(n, wo_in, &wo_out, 1, need_wscale, st_, &codes, &scales, &sc_ld)) {
+                q4_mul_sigmoid_q8_planes(att_, qg_, codes, scales, sc_ld, head_dim_, n_head_, n, st_);
+                const void* wp = B.wo.p;
+                const float sc = B.wo.scale;
+                float* yp = ao_;
+                const bool ok = need_wscale
+                                    ? dense_tc_->mul_q8_planes_prequant(&wp, &sc, &wo_out, &yp, 1, wo_in, n, st_)
+                                    : dense_tc_->mul_q8_0_prequant(&wp, &sc, &wo_out, &yp, 1, wo_in, n, st_);
+                if (!ok) throw std::runtime_error("attn: prequant Q8 GEMM failed for B.wo");
+                return;
+            }
+        }
+#endif
         mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
         lin(B.wo, att_, ao_, n);
     }
@@ -6772,6 +6835,7 @@ void Qwen4::apply_loop_mixer(int pass, int mi, const float* m_src, int n) {
 }
 
 void Qwen4::layer_head(Layer& L, int il, int n) {
+    gr_write_done_ = false;
     if (il == lo_ && (!loop_on() || il != loop_core_start_ || pass_ == 0)) {
         if (il != loop_core_start_) pass_ = 0;
         gr_deferred_write_ = false;
@@ -6783,6 +6847,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     const bool deferred_mc = gr_deferred_moe_combine_;
     gr_deferred_write_ = false;
     gr_deferred_moe_combine_ = false;
+    gr_write_done_ = false;
     sh_gu_mode_ = 0;
     if (B.has_ple) {
         ple(B, n);
@@ -6939,7 +7004,28 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     }
 }
 
+bool Qwen4::try_moe_sum_gr_write(const float* dx, const float* d_w, int il, int n) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (!moe_sum_gr_write_switch() || moe_left_ || loop_on() || opt_.dump || n <= kStageRows) return false;
+    if (strata::kernels::cvec().covers(il)) return false;
+    if (df2_ && !df2_tap_block_input_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size() &&
+        df2_tap_slot_[(size_t) il] >= 0)
+        return false;
+    if (dmtp_ && dmtp_l39_slot_ >= 0 && il == n_layer_ - 1 && !rows_of_ && !in_step_ && !in_co_read_) return false;
+    q4_moe_sum_gr_write(dx, d_w, fo_, r_, gr_inj_ffn_, n_embd_, n_used_, hc_, n, st_);
+    gr_write_done_ = true;
+    return true;
+#else
+    (void) dx; (void) d_w; (void) il; (void) n;
+    return false;
+#endif
+}
+
 void Qwen4::layer_tail(Layer&, int il, int n) {
+    if (gr_write_done_) {
+        gr_write_done_ = false;
+        return;
+    }
     bool tap_done = false;
     const bool allow_df2_tap = !loop_on() || il < loop_core_start_ || il >= loop_core_end_ || pass_ == loop_n_pass_ - 1;
 #if defined(STRATA_GPU_METAL)

@@ -1166,6 +1166,11 @@ protected:
         (void) n;
         return false;
     }
+    /// Optional architecture hook to fuse moe_sum(dx, d_w, fo_) with the following residual scatter write (when n_cpu==0).
+    virtual bool try_moe_sum_gr_write(const float* dx, const float* d_w, int il, int n) {
+        (void) dx; (void) d_w; (void) il; (void) n;
+        return false;
+    }
     bool moe_left_ = false;
     const float* moe_left_scale_ = nullptr;
     /// Opt-in single whole-model graph for full-VRAM decode/window (STRATA_POLY_FULL_GRAPH=1, default OFF on Metal/HIP/SYCL).

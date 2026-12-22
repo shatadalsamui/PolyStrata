@@ -1529,12 +1529,374 @@ size_t i8m_tile_bytes(int nj, int wr, bool raw) {
     return (size_t) -1;
 }
 
+// Direct-from-s_raw K-quant (Q4_K=12, Q5_K=13) INT8 Tensor Core kernel for CUDA SM80+ (STRATA_I8M_K64, default ON):
+//   - Eliminates the s_w decoded-weight SMEM buffer (decodes straight into mma.sync.m16n8k32 A-fragments).
+//   - Streams X in swizzled 64-byte double-buffered chunks (cp.async) and coalesces XD/XS once per 256-col super-block.
+//   - Uses CG=1 (NW=8 warps, WR=128 weight rows, MT=96 activation rows -> 0 duplicate unpack, bps=2, 0 stack spills).
+//   - Sub-blocks execute in exact ib=0..7 order per super-block -> bit-identical to i8m_kernel.
+#if !defined(__HIPCC__)
+__device__ __forceinline__ void i8m_k64_cp16(void* s, const void* g, bool ok) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 ::"r"((uint32_t) __cvta_generic_to_shared(s)), "l"(g), "r"(ok ? 16 : 0));
+#else
+    (void) s, (void) g, (void) ok;
+#endif
+}
+__device__ __forceinline__ void i8m_k64_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void i8m_k64_wait0() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
+}
+__device__ __forceinline__ int i8m_k64_swz64(int row, int c16) {
+    return (row * 4 + (c16 ^ (row & 3))) * 4;
+}
+__device__ __forceinline__ void i8m_k64_pair_sm(uint32_t s0, uint32_t s1, uint32_t s2, float d, float dm, int ib0,
+                                                float& sc0, float& mn0, float& sc1, float& mn1) {
+    uint32_t c0, m0, c1, m1;
+    if (ib0 < 4) {
+        const uint32_t sh = 8 * ib0;
+        const uint32_t v0 = (s0 >> sh) & 0xFFFFu;
+        const uint32_t v1 = (s1 >> sh) & 0xFFFFu;
+        c0 = v0 & 63u; c1 = (v0 >> 8) & 63u;
+        m0 = v1 & 63u; m1 = (v1 >> 8) & 63u;
+    } else {
+        const uint32_t sh = 8 * (ib0 - 4);
+        const uint32_t v2 = (s2 >> sh) & 0xFFFFu;
+        const uint32_t v0 = (s0 >> sh) & 0xFFFFu;
+        const uint32_t v1 = (s1 >> sh) & 0xFFFFu;
+        c0 = (v2 & 15u) | (((v0 >> 6) & 3u) << 4);
+        c1 = ((v2 >> 8) & 15u) | (((v0 >> 14) & 3u) << 4);
+        m0 = ((v2 >> 4) & 15u) | (((v1 >> 6) & 3u) << 4);
+        m1 = ((v2 >> 12) & 15u) | (((v1 >> 14) & 3u) << 4);
+    }
+    sc0 = d * (float) c0; mn0 = dm * (float) m0;
+    sc1 = d * (float) c1; mn1 = dm * (float) m1;
+}
+
+template <int T, int NJ, int WR, int SLD = 12>
+constexpr size_t i8m_k64_bytes() {
+    constexpr int MT = 16 * NJ;
+    constexpr int RW = i8m_raw_bytes(T) / 4;
+    return (size_t) (WR * RW + 2 * MT * 16 + 2 * MT * SLD + MT) * 4;
+}
+
+template <int T, int NJ, int WR, int PREF_W = 0>
+__global__ void __launch_bounds__((WR / 16) * 32)
+i8m_k64_direct_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_bytes, int n_out, int K,
+                      const uint8_t* __restrict__ X, const float* __restrict__ XD, const float* __restrict__ XS,
+                      const int32_t* __restrict__ bounds, int ch_per_e, const int32_t* __restrict__ ids,
+                      const int32_t* __restrict__ from, const long long* __restrict__ at,
+                      float* __restrict__ Y, long long ldy,
+                      const uint32_t* __restrict__ tiles, const int32_t* __restrict__ n_tiles) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    static_assert(T == 12 || T == 13, "i8m_k64_direct_kernel supports Q4_K (12) and Q5_K (13)");
+    constexpr int NW = WR / 16;
+    constexpr int NT = NW * 32;
+    constexpr int MT = 16 * NJ;
+    constexpr int NJW = 2 * NJ;
+    constexpr int RB = i8m_raw_bytes(T);
+    constexpr int RW = RB / 4;   // Q4_K=36, Q5_K=44 (naturally conflict-free for gid=0..7, tid4=0..3)
+    constexpr int NP = RB / 16;
+    constexpr int XLD = 16;
+    constexpr int SLD = 12;
+
+    extern __shared__ uint4 i8m_k64_dyn[];
+    uint32_t* const s_raw = (uint32_t*) i8m_k64_dyn;
+    uint32_t* const s_x = s_raw + WR * RW;
+    float* const s_xd = (float*) (s_x + 2 * MT * XLD);
+    float* const s_xs = s_xd + MT * SLD;
+    int* const s_id = (int*) (s_xs + MT * SLD);
+
+    int e = 0, ch = 0;
+    if (tiles) {
+        if ((int) blockIdx.y >= *n_tiles) return;
+        const uint32_t pk = tiles[blockIdx.y];
+        e = (int) (pk & 0xFFFFu);
+        ch = (int) (pk >> 16);
+    } else {
+        e = blockIdx.y / ch_per_e;
+        ch = blockIdx.y % ch_per_e;
+    }
+    const int c0 = bounds[e] + ch * MT, r1 = bounds[e + 1];
+    if (c0 >= r1) return;
+    const int ntok = min(MT, r1 - c0);
+    const int n0 = blockIdx.x * WR;
+    const int tid = threadIdx.x;
+    const uint8_t* const mat = W + (at ? (size_t) at[e] : (size_t) e * mat_bytes);
+
+    if (tid < MT) s_id[tid] = tid < ntok ? (ids ? ids[c0 + tid] : c0 + tid) : -1;
+
+    const int warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, tg = lane & 3;
+    const int i0 = warp * 16;
+
+    float acc[NJW][4];
+#pragma unroll
+    for (int n = 0; n < NJW; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
+
+    const auto issue_w = [&](int S) {
+        const uint8_t* const src = mat + (size_t) n0 * row_bytes + (size_t) S * RB;
+        for (int i = tid; i < WR * NP; i += NT) {
+            const int r = i / NP, c = i - r * NP;
+            const bool ok = n0 + r < n_out;
+            i8m_k64_cp16(s_raw + r * RW + 4 * c, ok ? src + (size_t) r * row_bytes + 16 * c : W, ok);
+        }
+    };
+
+    const auto pref_w = [&](int S) {
+        if constexpr (PREF_W) {
+            constexpr int NL = RB / 128 + 1;
+            const uint8_t* const src = mat + (size_t) n0 * row_bytes + (size_t) S * RB;
+            for (int i = tid; i < WR * NL; i += NT) {
+                const int r = i / NL, c = i - r * NL;
+                if (n0 + r < n_out && c * 128 < RB)
+                    asm volatile("prefetch.global.L2 [%0];" ::"l"(src + (size_t) r * row_bytes + c * 128));
+            }
+        }
+    };
+
+    const auto issue_sc = [&](int S) {
+        const int kb = S * 8;
+        for (int i = tid; i < MT * 2; i += NT) {
+            const int tok = i >> 1, c = i & 1;
+            const bool ok = tok < ntok && (kb + c * 4) < (K / 32);
+            const int xr = ok ? (from ? from[c0 + tok] : c0 + tok) : 0;
+            const size_t off = (size_t) xr * (K / 32) + kb + c * 4;
+            i8m_k64_cp16(s_xd + tok * SLD + c * 4, XD + off, ok);
+            i8m_k64_cp16(s_xs + tok * SLD + c * 4, XS + off, ok);
+        }
+    };
+
+    const auto issue_x = [&](int k_col, int xbuf) {
+        uint32_t* sx = s_x + xbuf * MT * XLD;
+        for (int i = tid; i < MT * 4; i += NT) {
+            const int tok = i >> 2, c = i & 3;
+            const bool ok = tok < ntok && (k_col + c * 16) < K;
+            const int xr = ok ? (from ? from[c0 + tok] : c0 + tok) : 0;
+            i8m_k64_cp16(sx + i8m_k64_swz64(tok, c), X + (size_t) xr * K + k_col + c * 16, ok);
+        }
+    };
+
+    const auto load_hdr = [&](uint4& h_lo, uint4& h_hi, float2& dm_lo, float2& dm_hi) {
+        const int rl = i0 + g, rh = rl + 8;
+        h_lo = (n0 + rl < n_out) ? *(const uint4*) (s_raw + rl * RW) : make_uint4(0, 0, 0, 0);
+        h_hi = (n0 + rh < n_out) ? *(const uint4*) (s_raw + rh * RW) : make_uint4(0, 0, 0, 0);
+        dm_lo = make_float2(i8_half(h_lo.x), -i8_half(h_lo.x >> 16));
+        dm_hi = make_float2(i8_half(h_hi.x), -i8_half(h_hi.x >> 16));
+    };
+
+    const auto compute_pair = [&](int pair, int xbuf, const uint4& h_lo, const uint4& h_hi,
+                                  const float2& dm_lo, const float2& dm_hi) {
+        const uint32_t* const sx = s_x + xbuf * MT * XLD;
+        const int ib0 = 2 * pair;
+        const int rl = i0 + g, rh = rl + 8;
+        const bool okl = (n0 + rl < n_out), okh = (n0 + rh < n_out);
+        const uint8_t* p0 = (const uint8_t*) (s_raw + rl * RW);
+        const uint8_t* p1 = (const uint8_t*) (s_raw + rh * RW);
+
+        float w00, w10, m00, m10, w01, w11, m01, m11;
+        i8m_k64_pair_sm(h_lo.y, h_lo.z, h_lo.w, dm_lo.x, dm_lo.y, ib0, w00, m00, w01, m01);
+        i8m_k64_pair_sm(h_hi.y, h_hi.z, h_hi.w, dm_hi.x, dm_hi.y, ib0, w10, m10, w11, m11);
+
+        constexpr int q_off_base = (T == 12) ? 16 : 48;
+        const int qoff = q_off_base + 32 * pair + 4 * tg;
+        const uint32_t q_lo0 = okl ? *(const uint32_t*) (p0 + qoff) : 0u;
+        const uint32_t q_lo1 = okl ? *(const uint32_t*) (p0 + qoff + 16) : 0u;
+        const uint32_t q_hi0 = okh ? *(const uint32_t*) (p1 + qoff) : 0u;
+        const uint32_t q_hi1 = okh ? *(const uint32_t*) (p1 + qoff + 16) : 0u;
+        uint32_t A0[4] = {q_lo0 & 0x0F0F0F0Fu, q_hi0 & 0x0F0F0F0Fu, q_lo1 & 0x0F0F0F0Fu, q_hi1 & 0x0F0F0F0Fu};
+        uint32_t A1[4] = {(q_lo0 >> 4) & 0x0F0F0F0Fu, (q_hi0 >> 4) & 0x0F0F0F0Fu,
+                          (q_lo1 >> 4) & 0x0F0F0F0Fu, (q_hi1 >> 4) & 0x0F0F0F0Fu};
+        if constexpr (T == 13) {
+            const int ib1 = ib0 + 1;
+            const int hboff = 16 + 4 * tg;
+            const uint32_t qh_lo0 = okl ? *(const uint32_t*) (p0 + hboff) : 0u;
+            const uint32_t qh_lo1 = okl ? *(const uint32_t*) (p0 + hboff + 16) : 0u;
+            const uint32_t qh_hi0 = okh ? *(const uint32_t*) (p1 + hboff) : 0u;
+            const uint32_t qh_hi1 = okh ? *(const uint32_t*) (p1 + hboff + 16) : 0u;
+            A0[0] |= ((qh_lo0 >> ib0) & 0x01010101u) << 4;
+            A0[1] |= ((qh_hi0 >> ib0) & 0x01010101u) << 4;
+            A0[2] |= ((qh_lo1 >> ib0) & 0x01010101u) << 4;
+            A0[3] |= ((qh_hi1 >> ib0) & 0x01010101u) << 4;
+            A1[0] |= ((qh_lo0 >> ib1) & 0x01010101u) << 4;
+            A1[1] |= ((qh_hi0 >> ib1) & 0x01010101u) << 4;
+            A1[2] |= ((qh_lo1 >> ib1) & 0x01010101u) << 4;
+            A1[3] |= ((qh_hi1 >> ib1) & 0x01010101u) << 4;
+        }
+
+        const int b_tok_base = lane & 7;
+        const int b_c16 = (lane >> 4) * 2 + ((lane >> 3) & 1);
+#pragma unroll
+        for (int n = 0; n < NJW; ++n) {
+            const int j0 = 8 * n;
+            if (j0 >= ntok) break;
+            uint32_t B[4];
+            i8m_ldsm4(B, sx + i8m_k64_swz64(b_tok_base + j0, b_c16));
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int b = ib0 + h;
+                const int tk0 = j0 + 2 * tg;
+                const float x0 = s_xd[tk0 * SLD + b];
+                const float x1 = s_xd[(tk0 + 1) * SLD + b];
+                const float s0 = s_xs[tk0 * SLD + b];
+                const float s1 = s_xs[(tk0 + 1) * SLD + b];
+                const uint32_t* AA = (h == 0) ? A0 : A1;
+                const float f0 = (h == 0) ? w00 : w01, f1 = (h == 0) ? w10 : w11;
+                const float mn0 = (h == 0) ? m00 : m01, mn1 = (h == 0) ? m10 : m11;
+                int c[4] = {0, 0, 0, 0};
+                i8m_mma32(c, AA[0], AA[1], AA[2], AA[3], B[2 * h], B[2 * h + 1]);
+                acc[n][0] = fmaf((float) c[0], f0 * x0, acc[n][0]);
+                acc[n][1] = fmaf((float) c[1], f0 * x1, acc[n][1]);
+                acc[n][2] = fmaf((float) c[2], f1 * x0, acc[n][2]);
+                acc[n][3] = fmaf((float) c[3], f1 * x1, acc[n][3]);
+                acc[n][0] = fmaf(mn0, s0, acc[n][0]);
+                acc[n][1] = fmaf(mn0, s1, acc[n][1]);
+                acc[n][2] = fmaf(mn1, s0, acc[n][2]);
+                acc[n][3] = fmaf(mn1, s1, acc[n][3]);
+            }
+        }
+    };
+
+    const int stages = (K + 255) / 256;
+    const int n_pairs = stages * 4;
+    issue_w(0);
+    issue_sc(0);
+    issue_x(0, 0);
+    i8m_k64_commit();
+
+    uint4 h_lo = {}, h_hi = {};
+    float2 dm_lo = {}, dm_hi = {};
+
+    for (int S = 0; S < stages; ++S) {
+        const bool next_s = (S + 1 < stages);
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            const int p = S * 4 + sub;
+            const int xb = p & 1;
+            i8m_k64_wait0();
+            __syncthreads();
+            if (p + 1 < n_pairs) {
+                issue_x((p + 1) * 64, xb ^ 1);
+                i8m_k64_commit();
+            }
+            if constexpr (PREF_W) {
+                if (sub == 2 && next_s) pref_w(S + 1);
+            }
+            if (sub == 0) load_hdr(h_lo, h_hi, dm_lo, dm_hi);
+            compute_pair(sub, xb, h_lo, h_hi, dm_lo, dm_hi);
+            if (sub == 3 && next_s) {
+                __syncthreads();
+                issue_w(S + 1);
+                issue_sc(S + 1);
+                i8m_k64_commit();
+            }
+        }
+    }
+
+#pragma unroll
+    for (int n = 0; n < NJW; ++n) {
+        const int j0 = 8 * n;
+        if (j0 >= ntok) break;
+#pragma unroll
+        for (int l = 0; l < 2; ++l) {
+            const int id = s_id[j0 + 2 * tg + l];
+            if (id < 0) continue;
+            float* out = Y + (size_t) id * (size_t) ldy;
+            const int ia = n0 + i0 + g;
+            if (ia < n_out) out[ia] = acc[n][l];
+            if (ia + 8 < n_out) out[ia + 8] = acc[n][2 + l];
+        }
+    }
+#else
+    (void) W; (void) mat_bytes; (void) row_bytes; (void) n_out; (void) K;
+    (void) X; (void) XD; (void) XS; (void) bounds; (void) ch_per_e;
+    (void) ids; (void) from; (void) at; (void) Y; (void) ldy; (void) tiles; (void) n_tiles;
+#endif
+}
+
+template <int T, int PREF_W>
+bool i8m_launch_k64(const I8mCard& card, int dev, cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t row_bytes,
+                    int n_out, int K, const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds,
+                    int n_mats, int max_rows, const int32_t* ids, const int32_t* from, const long long* at,
+                    float* Y, long long ldy, int64_t total_rows) {
+    if constexpr (T == 12 || T == 13) {
+        constexpr int NJ = 6, WR = 128, MT = 16 * NJ;
+        constexpr size_t bytes = i8m_k64_bytes<T, NJ, WR>();
+        if (bytes > card.shared) return false;
+        const long long ch = (max_rows + MT - 1) / MT, gy = (long long) n_mats * ch;
+        if (gy > 65535) return false;
+        static const bool compact_on = [] { const char* v = std::getenv("STRATA_I8M_COMPACT"); return v == nullptr || v[0] != '0'; }();
+        const uint32_t* d_tiles = nullptr;
+        const int32_t* d_ntiles = nullptr;
+        long long launch_gy = gy;
+        if (compact_on && total_rows > 0 && ch > 1 && gy >= 512 && n_mats <= 65535 && ch <= 65535) {
+            const long long upper = std::min<long long>(gy, (total_rows / MT) + n_mats);
+            if (upper * 2 <= gy) {
+                uint32_t* tb = nullptr;
+                int32_t* nb = nullptr;
+                if (i8m_compact_buf(dev, (int) upper, tb, nb)) {
+                    i8m_build_tiles_kernel<<<1, 256, 0, s>>>(bounds, n_mats, MT, tb, nb, (int) upper);
+                    if (cudaGetLastError() == cudaSuccess) {
+                        d_tiles = tb;
+                        d_ntiles = nb;
+                        launch_gy = upper;
+                    }
+                }
+            }
+        }
+        static bool attr[64];
+        if (!attr[dev]) {
+            (void) cudaFuncSetAttribute(i8m_k64_direct_kernel<T, NJ, WR, PREF_W>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
+            attr[dev] = true;
+        }
+        const dim3 grid((unsigned) ((n_out + WR - 1) / WR), (unsigned) launch_gy);
+        i8m_k64_direct_kernel<T, NJ, WR, PREF_W><<<grid, (WR / 16) * 32, bytes, s>>>(
+            W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, (int) ch, ids, from, at, Y, ldy, d_tiles, d_ntiles);
+        return cudaGetLastError() == cudaSuccess;
+    } else {
+        (void) card; (void) dev; (void) s; (void) W; (void) mat_bytes; (void) row_bytes;
+        (void) n_out; (void) K; (void) X; (void) XD; (void) XS; (void) bounds;
+        (void) n_mats; (void) max_rows; (void) ids; (void) from; (void) at;
+        (void) Y; (void) ldy; (void) total_rows;
+        return false;
+    }
+}
+#endif
+
 // the tile as wide in activation rows as the launch's rows need, of what the card has the shared memory for
 template <int T>
 bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t* W, size_t mat_bytes, size_t row_bytes, int n_out, int K,
                      const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds, int n_mats, int max_rows,
                      const int32_t* ids, const int32_t* from, const long long* at, float* Y, long long ldy,
                      int64_t total_rows = 0) {
+#if !defined(__HIPCC__)
+    if constexpr (T == 12 || T == 13) {
+        static const int k64_mode = [] {
+            const char* v = std::getenv("STRATA_I8M_K64");
+            if (!v || !v[0]) return 1;
+            if (v[0] == '0') return 0;
+            return v[0] == '2' ? 2 : 1;
+        }();
+        // Fast direct-from-s_raw K64 path for Ampere+ Q4_K / Q5_K when rows are large enough (MT=96, WR=128, CG=1, bps=2).
+        if (k64_mode > 0 && card.arch >= 800 && max_rows > 64 && n_out >= 128 && K >= 256 && K % 256 == 0 &&
+            (uintptr_t) W % 16 == 0 && row_bytes % 16 == 0 && (at != nullptr || mat_bytes % 16 == 0) &&
+            (uintptr_t) X % 16 == 0 && (uintptr_t) XD % 16 == 0 && (uintptr_t) XS % 16 == 0) {
+            const bool ok = (k64_mode == 2)
+                ? i8m_launch_k64<T, 1>(card, dev, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats,
+                                       max_rows, ids, from, at, Y, ldy, total_rows)
+                : i8m_launch_k64<T, 0>(card, dev, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats,
+                                       max_rows, ids, from, at, Y, ldy, total_rows);
+            if (ok) return true;
+        }
+    }
+#endif
     int nj = max_rows <= 16 ? 1 : max_rows <= 32 ? 2 : max_rows <= 64 ? 4 : 8;
     const int wr = i8m_rows(T, nj) == 128 && n_out >= 128 && i8m_tile_bytes<T>(8, 128, false) <= card.shared ? 128 : 64;
     // The raw stage: whole stages, no piece before the matrices' start, rows of whole pieces for a type read so; and as

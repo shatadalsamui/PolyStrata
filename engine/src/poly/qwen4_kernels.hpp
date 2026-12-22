@@ -76,13 +76,21 @@ void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, voi
 /// for q4_gr_up_mean_tc; xn may be nullptr (not written).  xq optional; the same bits.
 void q4_gr_norm_rs_quant(float* r, const float* block_out, const float* prev_inject, const float* w_norm,
                          float* rs, float* xn, void* xq, int n_embd, int hc, int rows, float eps, void* stream);
-/// Fused q4_gr_[write_]norm_rs + prefill_q8 activation quantization: writes optional r (when block_out != nullptr),
+/// Fused GR [write +] RMSNorm + prefill_q8 activation quantization: writes optional r (when block_out != nullptr),
 /// rs[rows * hc], int8 codes[rows, hc * n_embd], and coalesced FP32 scales[hc * (n_embd / 32)][sc_ld] directly from
 /// registers without writing or re-reading FP32 gr_xn_.  Requires n_embd <= 2048 and n_embd % 32 == 0.
 /// Tail rows [rows, sc_ld) in `scales` are left untouched (caller zeros if sc_ld > rows).
 void q4_gr_norm_rs_q8_planes(float* r, const float* block_out, const float* prev_inject, const float* w_norm,
                              float* rs, int8_t* codes, float* scales, int64_t sc_ld,
                              int n_embd, int hc, int rows, float eps, void* stream);
+/// Fused attention output gate (att * sigmoid(qg + head_dim)) + prefill_q8 activation plane quantization.
+/// Tail rows [rows, sc_ld) in `scales` are left untouched (caller zeros if sc_ld > rows).
+void q4_mul_sigmoid_q8_planes(const float* att, const float* qg, int8_t* codes, float* scales, int64_t sc_ld,
+                              int head_dim, int n_head, int rows, void* stream);
+/// Fused MoE weighted sum + shared expert residual + GR residual scatter write into r[rows, hc * n_embd].
+/// Eliminates the fo_[rows, n_embd] DRAM write and re-read between moe_sum_kernel and q4_gr_write_kernel.
+void q4_moe_sum_gr_write(const float* x, const float* w, const float* fo, float* r, const float* inject,
+                         int n_embd, int n_used, int hc, int rows, void* stream);
 /// The up projection (whole, BF16: wup [hc * n_embd][k]) and the gated stream mean (q4_gr_gate_mean_quant, with xn
 /// recomputed from r, rs and w_norm) in one kernel for a prompt batch (sm_80+ CUDA, hc 4): the gate is never written.
 /// lo: silu's rows in BF16 (the lo_bf16 of the silu calls above).  False, nothing launched, where it does not apply.
@@ -658,6 +666,16 @@ bool q4_gdn_prompt_fused(const float* qkv_in, int qkv_stride, const float* z_in,
                          float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes,
                          int s_dim, int v_heads, int k_heads, int rows, float eps,
                          bool sigmoid_gate, void* stream);
+/// Same as q4_gdn_prompt_fused(), but writes prefill_q8 int8 codes[rows, v_heads * s_dim] and coalesced
+/// FP32 scales[(v_heads * s_dim) / 32][sc_ld] straight from gdn_out_norm registers (no FP32 `out` round-trip).
+/// Tail rows [rows, sc_ld) in `scales` are left untouched (caller zeros if sc_ld > rows).
+bool q4_gdn_prompt_fused_q8p(const float* qkv_in, int qkv_stride, const float* z_in, int z_stride,
+                             const float* alpha_in, const float* beta_in, int ab_stride,
+                             const float* conv_w, float* hist, const float* dt, const float* ssm_a,
+                             float* state, const float* o_norm, int8_t* codes, float* scales, int64_t sc_ld,
+                             float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes,
+                             int s_dim, int v_heads, int k_heads, int rows, float eps,
+                             bool sigmoid_gate, void* stream);
 
 // ---- 11. Opt-in CUDA SM80+ QSA Select V2 (TC Scoring, Partitioned Prompt Top-K, Cluster/Reg Decode Top-K) ----
 
