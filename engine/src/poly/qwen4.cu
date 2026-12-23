@@ -5020,6 +5020,50 @@ void q4_swiglu_clamp_q8_1(const float* gate, const float* up, void* q8, int n, i
     launched("q4_swiglu_clamp_q8_1");
 }
 
+template <int MAX_T, bool QUANT>
+__global__ void __launch_bounds__(128)
+q4_gr_down_q8_planes_kernel(const uint8_t* __restrict__ w, int n_out, const QB* xn_xq,
+                            float* lo, QB* lo_xq,
+                            float* inject, unsigned* q8_cnt,
+                            int hc_dim, int hc_lr, int hc, int rows) {
+    pdl_trigger();
+    pdl_wait();
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int nb = hc_dim >> 5;
+    const int8_t* wc = reinterpret_cast<const int8_t*>(w) + static_cast<size_t>(r) * hc_dim;
+    const __half* ws = reinterpret_cast<const __half*>(w + static_cast<size_t>(n_out) * hc_dim) +
+                       static_cast<size_t>(r) * nb;
+    const int gi = tid >> 2, q = tid & 3;
+    float acc[MAX_T] = {};
+    for (int kbx = gi; kbx < nb; kbx += 32) {
+        const int2 wv = *reinterpret_cast<const int2*>(wc + (kbx << 5) + (q << 3));
+        const float dw = __half2float(__ldg(ws + kbx));
+#pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            if (t < rows) {
+                const QB* xb = xn_xq + static_cast<size_t>(t) * nb + kbx;
+                const int* u = reinterpret_cast<const int*>(xb->qs) + (q << 1);
+                int sumi = STRATA_DP4A(wv.x, u[0], STRATA_DP4A(wv.y, u[1], 0));
+                acc[t] = fmaf(dw * __low2float(xb->ds), static_cast<float>(sumi), acc[t]);
+            }
+        }
+    }
+    gr_down_epilogue<MAX_T, QUANT>(acc, r, hc_lr, hc, rows, lo, lo_xq, inject, q8_cnt);
+}
+
+template <int MAX_T>
+void launch_gr_down_q8_planes(const void* w, const void* xn_xq, float* lo, void* lo_xq, float* inject, unsigned* q8_cnt,
+                              int n_out, int hc_dim, int hc_lr, int hc, int rows, void* stream) {
+    if (lo_xq) {
+        launch_pdl(q4_gr_down_q8_planes_kernel<MAX_T, true>, dim3(n_out), dim3(128), 0, cs(stream),
+                   (const uint8_t*) w, n_out, (const QB*) xn_xq, lo, (QB*) lo_xq, inject, q8_cnt, hc_dim, hc_lr, hc, rows);
+    } else {
+        launch_pdl(q4_gr_down_q8_planes_kernel<MAX_T, false>, dim3(n_out), dim3(128), 0, cs(stream),
+                   (const uint8_t*) w, n_out, (const QB*) xn_xq, lo, (QB*) nullptr, inject, (unsigned*) nullptr, hc_dim, hc_lr, hc, rows);
+    }
+}
+
 template <int MAX_T>
 void launch_gr_down_q8(const void* w, const void* xn_xq, float* lo, void* lo_xq, float* inject, unsigned* q8_cnt,
                        int n_out, int hc_dim, int hc_lr, int hc, int rows, void* stream) {
@@ -5263,6 +5307,16 @@ bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const f
         else if (rows <= 4) launch_gr_down_q8<4>(w, xn_xq, lo, inline_q8, inject, inline_cnt, n_out, hc_dim, hc_lr, hc, rows, stream);
         else launch_gr_down_q8<8>(w, xn_xq, lo, inline_q8, inject, inline_cnt, n_out, hc_dim, hc_lr, hc, rows, stream);
         launched("q4_gr_down_q8");
+        finish_fast_q8();
+        return true;
+    }
+    if (w_type == 1002 /* kTypeQ8Planes */) {
+        if (!xn_xq || (hc_dim % 32) != 0) return false;
+        if (rows == 1) launch_gr_down_q8_planes<1>(w, xn_xq, lo, inline_q8, inject, inline_cnt, n_out, hc_dim, hc_lr, hc, rows, stream);
+        else if (rows <= 2) launch_gr_down_q8_planes<2>(w, xn_xq, lo, inline_q8, inject, inline_cnt, n_out, hc_dim, hc_lr, hc, rows, stream);
+        else if (rows <= 4) launch_gr_down_q8_planes<4>(w, xn_xq, lo, inline_q8, inject, inline_cnt, n_out, hc_dim, hc_lr, hc, rows, stream);
+        else launch_gr_down_q8_planes<8>(w, xn_xq, lo, inline_q8, inject, inline_cnt, n_out, hc_dim, hc_lr, hc, rows, stream);
+        launched("q4_gr_down_q8_planes");
         finish_fast_q8();
         return true;
     }

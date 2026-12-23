@@ -1945,4 +1945,629 @@ bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int 
     return true;
 }
 
+// ============================================================================
+// 4. Fused BF16-TC Scoring + Exact Running Top-512 (STRATA_QSA_FUSED_SELECT)
+//    Eliminates score_ DRAM round-trip, q_chunk splitting, and q4_topk_part/merge.
+//    Reuses 24 MiB of existing `score_` buffer (0 extra VRAM). Bit-exact with
+//    q4_qsa_score_bf16_pool + q4_qsa_topk_v2 on SM80+.
+// ============================================================================
+namespace {
+
+int fused_select_mode() {
+    static const int mode = []() {
+        const char* s = std::getenv("STRATA_QSA_FUSED_SELECT");
+        if (!s || !s[0]) return 1;
+        if (s[0] == '0') return 0;
+        const int v = std::atoi(s);
+        return v > 0 ? v : 1;
+    }();
+    return mode;
+}
+
+constexpr int FS_NW = 8;
+constexpr int FS_QT = FS_NW * 4;     // 32 queries/CTA
+constexpr int FS_NB = 64;            // keys/SMEM stage
+constexpr int FS_NC = 16;            // inner N tile
+constexpr int FS_S = 3;              // stripes (512 rows -> 48 CTAs = exact 2 waves on 24 SMs)
+constexpr int FS_SUB = 512;          // rows per wave reusing L2-hot 24 MiB scratch
+constexpr int FS_CAP = 1536;         // per-(CTA, q) staging buffer (3x top-512)
+constexpr int FS_K = 512;            // exact top_blocks supported
+constexpr int FS_KS = IDX_DIM + 8;
+
+constexpr size_t fs_run_elems() { return (size_t) FS_SUB * FS_S * FS_K; }
+constexpr size_t fs_tmp_elems() { return (size_t) (FS_S * (FS_SUB / FS_QT)) * FS_QT * FS_CAP; }
+constexpr size_t fs_need_bytes() {
+    return (fs_run_elems() + fs_tmp_elems()) * (sizeof(uint32_t) + sizeof(int32_t)) +
+           (size_t) FS_SUB * FS_S * sizeof(int32_t) + 256;
+}
+
+struct FusedExactSM {
+    union {
+        int hist[4][256];
+        uint64_t ties[512];
+    } temp;
+    int scan[16];
+    uint32_t pref_hi, mask_hi, pref_lo, mask_lo;
+    int rem, sel, cutoff, wcnt, tcnt;
+    uint32_t min_hi;
+};
+
+__device__ __forceinline__ uint64_t fs_pack_kb(uint32_t hi, int32_t b) {
+    return ((uint64_t) hi << 32) | (uint32_t) (0xffffffffu - (uint32_t) b);
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ void fs_select_exact_soa(uint32_t* rk_hi, int32_t* rk_b, int rn,
+                                    const uint32_t* c_hi, const int32_t* c_b, int nn,
+                                    int K, float& th_f, FusedExactSM& s,
+                                    uint32_t* s_win_hi, int32_t* s_win_b) {
+    const int t = threadIdx.x, warp = t >> 5;
+    if (t == 0) { s.pref_hi = 0u; s.mask_hi = 0u; s.pref_lo = 0u; s.mask_lo = 0u; s.rem = K; s.sel = -1; }
+    __syncthreads();
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = t; i < 4 * 256; i += 256) (&s.temp.hist[0][0])[i] = 0;
+        __syncthreads();
+        const uint32_t pref = s.pref_hi, mask = s.mask_hi;
+        for (int i = t; i < rn; i += 256) {
+            const uint32_t hi = rk_hi[i];
+            if ((hi & mask) == pref) atomicAdd(&s.temp.hist[warp & 3][(hi >> shift) & 255u], 1);
+        }
+        for (int i = t; i < nn; i += 256) {
+            const uint32_t hi = c_hi[i];
+            if ((hi & mask) == pref) atomicAdd(&s.temp.hist[warp & 3][(hi >> shift) & 255u], 1);
+        }
+        __syncthreads();
+        int h = s.temp.hist[0][t] + s.temp.hist[1][t] + s.temp.hist[2][t] + s.temp.hist[3][t];
+        __syncthreads();
+        int total;
+        const int below = block_excl_scan_256(h, s.scan, total);
+        const int above = total - below - h;
+        const int rem = s.rem;
+        __syncthreads();
+        if (above < rem && above + h >= rem) {
+            s.pref_hi |= (uint32_t) t << shift;
+            s.mask_hi |= 255u << shift;
+            s.rem = rem - above;
+            s.sel = h;
+        }
+        __syncthreads();
+        if (s.sel == s.rem) break;
+    }
+    if (s.sel != s.rem) {
+        const uint32_t phi = s.pref_hi;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            for (int i = t; i < 4 * 256; i += 256) (&s.temp.hist[0][0])[i] = 0;
+            __syncthreads();
+            const uint32_t pref = s.pref_lo, mask = s.mask_lo;
+            for (int i = t; i < rn; i += 256) {
+                if (rk_hi[i] == phi) {
+                    const uint32_t lo = 0xffffffffu - (uint32_t) rk_b[i];
+                    if ((lo & mask) == pref) atomicAdd(&s.temp.hist[warp & 3][(lo >> shift) & 255u], 1);
+                }
+            }
+            for (int i = t; i < nn; i += 256) {
+                if (c_hi[i] == phi) {
+                    const uint32_t lo = 0xffffffffu - (uint32_t) c_b[i];
+                    if ((lo & mask) == pref) atomicAdd(&s.temp.hist[warp & 3][(lo >> shift) & 255u], 1);
+                }
+            }
+            __syncthreads();
+            int h = s.temp.hist[0][t] + s.temp.hist[1][t] + s.temp.hist[2][t] + s.temp.hist[3][t];
+            __syncthreads();
+            int total;
+            const int below = block_excl_scan_256(h, s.scan, total);
+            const int above = total - below - h;
+            const int rem = s.rem;
+            __syncthreads();
+            if (above < rem && above + h >= rem) {
+                s.pref_lo |= (uint32_t) t << shift;
+                s.mask_lo |= 255u << shift;
+                s.rem = rem - above;
+                s.sel = h;
+            }
+            __syncthreads();
+            if (s.sel == s.rem) break;
+        }
+    }
+    const uint32_t phi = s.pref_hi, plo = s.pref_lo;
+    if (t == 0) s.wcnt = 0;
+    __syncthreads();
+    for (int i = t; i < rn; i += 256) {
+        const uint32_t hi = rk_hi[i];
+        const int32_t b = rk_b[i];
+        if (hi > phi || (hi == phi && (0xffffffffu - (uint32_t) b) >= plo)) {
+            const int p = atomicAdd(&s.wcnt, 1);
+            if (p < K) { s_win_hi[p] = hi; s_win_b[p] = b; }
+        }
+    }
+    for (int i = t; i < nn; i += 256) {
+        const uint32_t hi = c_hi[i];
+        const int32_t b = c_b[i];
+        if (hi > phi || (hi == phi && (0xffffffffu - (uint32_t) b) >= plo)) {
+            const int p = atomicAdd(&s.wcnt, 1);
+            if (p < K) { s_win_hi[p] = hi; s_win_b[p] = b; }
+        }
+    }
+    __syncthreads();
+    for (int i = t; i < K; i += 256) { rk_hi[i] = s_win_hi[i]; rk_b[i] = s_win_b[i]; }
+    th_f = (phi == 0u) ? -1.0f : ((phi & 0x80000000u) ? __uint_as_float(phi & 0x7fffffffu) : -__uint_as_float(~phi));
+    __syncthreads();
+}
+
+__device__ void fs_select_fast_soa(uint32_t* rk_hi, int32_t* rk_b, int& rn,
+                                   const uint32_t* c_hi, const int32_t* c_b, int nn,
+                                   uint32_t hi_max, int K, float& th_f, FusedExactSM& s,
+                                   uint32_t* s_win_hi, int32_t* s_win_b) {
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int tot = rn + nn;
+    if (tot <= K) {
+        for (int i = t; i < nn; i += 256) { rk_hi[rn + i] = c_hi[i]; rk_b[rn + i] = c_b[i]; }
+        rn = tot;
+        __syncthreads();
+        if (rn == K) {
+            uint32_t mn = 0xffffffffu;
+            for (int i = t; i < K; i += 256) mn = min(mn, rk_hi[i]);
+            if (t == 0) s.min_hi = 0xffffffffu;
+            __syncthreads();
+            for (int o = 16; o > 0; o >>= 1) mn = min(mn, __shfl_xor_sync(0xffffffffu, mn, o));
+            if (lane == 0) atomicMin(&s.min_hi, mn);
+            __syncthreads();
+            const uint32_t mhi = s.min_hi;
+            th_f = (mhi == 0u) ? -1.0f : ((mhi & 0x80000000u) ? __uint_as_float(mhi & 0x7fffffffu) : -__uint_as_float(~mhi));
+        }
+        __syncthreads();
+        return;
+    }
+
+    const uint32_t base = hi_max > (4u << 23) ? (hi_max - (4u << 23)) : 0u;
+    auto bin_of = [&](uint32_t hi) -> uint32_t {
+        return min(255u, (max(base, hi) - base) >> 17);
+    };
+
+    for (int i = t; i < 4 * 256; i += 256) (&s.temp.hist[0][0])[i] = 0;
+    __syncthreads();
+    for (int i = t; i < rn; i += 256) atomicAdd(&s.temp.hist[warp & 3][bin_of(rk_hi[i])], 1);
+    for (int i = t; i < nn; i += 256) atomicAdd(&s.temp.hist[warp & 3][bin_of(c_hi[i])], 1);
+    __syncthreads();
+    int h = s.temp.hist[0][t] + s.temp.hist[1][t] + s.temp.hist[2][t] + s.temp.hist[3][t];
+    __syncthreads();
+    int total;
+    const int below = block_excl_scan_256(h, s.scan, total);
+    const int above = tot - below - h;
+    if (above < K && above + h >= K) { s.cutoff = t; s.rem = K - above; s.sel = h; }
+    __syncthreads();
+    const uint32_t cutoff = (uint32_t) s.cutoff;
+    const int boundary = s.sel, keep = s.rem;
+    if (boundary > 256 && keep != boundary) {
+        fs_select_exact_soa(rk_hi, rk_b, rn, c_hi, c_b, nn, K, th_f, s, s_win_hi, s_win_b);
+        rn = K;
+        return;
+    }
+
+    if (t == 0) { s.wcnt = 0; s.tcnt = 0; }
+    __syncthreads();
+    uint64_t* ties = s.temp.ties;
+    for (int i = t; i < rn; i += 256) {
+        const uint32_t hi = rk_hi[i];
+        const int32_t b = rk_b[i];
+        const uint32_t bin = bin_of(hi);
+        if (bin > cutoff || (keep == boundary && bin == cutoff)) {
+            const int p = atomicAdd(&s.wcnt, 1);
+            if (p < K) { s_win_hi[p] = hi; s_win_b[p] = b; }
+        } else if (bin == cutoff) {
+            const int p = atomicAdd(&s.tcnt, 1);
+            if (p < 512) ties[p] = fs_pack_kb(hi, b);
+        }
+    }
+    for (int i = t; i < nn; i += 256) {
+        const uint32_t hi = c_hi[i];
+        const int32_t b = c_b[i];
+        const uint32_t bin = bin_of(hi);
+        if (bin > cutoff || (keep == boundary && bin == cutoff)) {
+            const int p = atomicAdd(&s.wcnt, 1);
+            if (p < K) { s_win_hi[p] = hi; s_win_b[p] = b; }
+        } else if (bin == cutoff) {
+            const int p = atomicAdd(&s.tcnt, 1);
+            if (p < 512) ties[p] = fs_pack_kb(hi, b);
+        }
+    }
+    __syncthreads();
+    if (keep != boundary) {
+        if (t < boundary) {
+            const uint64_t key = ties[t];
+            int better = 0;
+            for (int p = 0; p < boundary; ++p) better += (ties[p] > key);
+            if (better < keep) {
+                s_win_hi[K - keep + better] = (uint32_t) (key >> 32);
+                s_win_b[K - keep + better] = (int32_t) (0xffffffffu - (uint32_t) key);
+            }
+        }
+        __syncthreads();
+    }
+    uint32_t mn = 0xffffffffu;
+    for (int i = t; i < K; i += 256) {
+        const uint32_t hi = s_win_hi[i];
+        rk_hi[i] = hi;
+        rk_b[i] = s_win_b[i];
+        mn = min(mn, hi);
+    }
+    rn = K;
+    if (t == 0) s.min_hi = 0xffffffffu;
+    __syncthreads();
+    for (int o = 16; o > 0; o >>= 1) mn = min(mn, __shfl_xor_sync(0xffffffffu, mn, o));
+    if (lane == 0) atomicMin(&s.min_hi, mn);
+    __syncthreads();
+    const uint32_t mhi = s.min_hi;
+    th_f = (mhi == 0u) ? -1.0f : ((mhi & 0x80000000u) ? __uint_as_float(mhi & 0x7fffffffu) : -__uint_as_float(~mhi));
+    __syncthreads();
+}
+#endif
+
+__global__ void __launch_bounds__(FS_NW * 32, 2)
+q4_qsa_fused_select_bf16_kernel(const float* __restrict__ idx_q, const uint16_t* __restrict__ idx_pool,
+                                uint32_t* __restrict__ run_hi_all, int32_t* __restrict__ run_b_all,
+                                int32_t* __restrict__ run_cnt,
+                                uint32_t* __restrict__ tmp_hi_all, int32_t* __restrict__ tmp_b_all,
+                                int max_blocks, int top_blocks, int idx_block, long long pos, int rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(16) uint16_t raw_sm[];
+    uint16_t* ksm = raw_sm;
+    FusedExactSM* sm_e = reinterpret_cast<FusedExactSM*>(ksm + 2 * FS_NB * FS_KS);
+    uint32_t* s_whi = reinterpret_cast<uint32_t*>(sm_e + 1);
+    int32_t* s_wb = reinterpret_cast<int32_t*>(s_whi + FS_K);
+    float* s_th = reinterpret_cast<float*>(s_wb + FS_K);
+    uint32_t* s_himax = reinterpret_cast<uint32_t*>(s_th + FS_QT);
+    int32_t* s_rn = reinterpret_cast<int32_t*>(s_himax + FS_QT);
+    int32_t* s_cc = reinterpret_cast<int32_t*>(s_rn + FS_QT);
+    uint32_t* s_fmask = reinterpret_cast<uint32_t*>(s_cc + FS_QT);
+
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
+    const int stripe = (int) blockIdx.x, q0 = (int) blockIdx.y * FS_QT;
+    if (q0 >= rows) return;
+    const int64_t hi = min((int64_t) max_blocks, (int64_t) ((pos + min(q0 + FS_QT, rows)) / idx_block));
+    const int64_t stride = (int64_t) FS_S * FS_NB;
+    const float inv_sqrt_d = rsqrtf((float) IDX_DIM);
+    if (t < FS_QT) { s_th[t] = -1.0f; s_himax[t] = 0u; s_rn[t] = 0; s_cc[t] = 0; }
+    if (t == 0) *s_fmask = 0u;
+
+    const size_t cta_id = (size_t) blockIdx.y * gridDim.x + blockIdx.x;
+    uint32_t* my_thi = tmp_hi_all + cta_id * FS_QT * FS_CAP;
+    int32_t* my_tb = tmp_b_all + cta_id * FS_QT * FS_CAP;
+
+    uint32_t qa[IDX_DIM / 16][4];
+    int qrow[2], qnv[2];
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int r = warp * 16 + gid + half * 8;
+        qrow[half] = q0 + (r >> 2);
+        const int qr = min(qrow[half], rows - 1);
+        qnv[half] = (qrow[half] < rows) ? (int) ((pos + qrow[half] + 1) / idx_block) : 0;
+        const float* qp = idx_q + (size_t) qr * IDX_HEADS * IDX_DIM + (size_t) (r & 3) * IDX_DIM;
+#pragma unroll
+        for (int k = 0; k < IDX_DIM / 16; ++k)
+#pragma unroll
+            for (int col = 0; col < 2; ++col) {
+                float2 v = make_float2(0.f, 0.f);
+                if (qrow[half] < rows) v = *reinterpret_cast<const float2*>(qp + k * 16 + lid * 2 + col * 8);
+                qa[k][half + 2 * col] = bf2_cvt(v.x, v.y);
+            }
+    }
+
+    constexpr int PF = (FS_NB * IDX_DIM / 8) / (FS_NW * 32);
+    auto issue_cp = [&](int buf, int64_t b0) {
+        uint16_t* dst = ksm + buf * FS_NB * FS_KS;
+#pragma unroll
+        for (int i = 0; i < PF; ++i) {
+            const int e = i * (FS_NW * 32) + t, row = e / (IDX_DIM / 8), c = (e % (IDX_DIM / 8)) * 8;
+            cp_async16_sel(dst + row * FS_KS + c, idx_pool + (size_t) (b0 + row) * IDX_DIM + c,
+                           b0 + row >= 0 && b0 + row < hi);
+        }
+        cp_async_commit_sel();
+    };
+
+    // Reverse scan: hits recent window first (high scores in LLM attention raise s_th immediately).
+    const int64_t first = (int64_t) stripe * FS_NB;
+    const int64_t n_tiles = (hi > first) ? ((hi - 1 - first) / stride + 1) : 0;
+    const int64_t b_start = first + (n_tiles - 1) * stride;
+    const int64_t b_step = -stride;
+    float th_loc[2] = {-1.0f, -1.0f};
+    uint32_t himax_loc[2] = {0u, 0u};
+    const int ql0 = warp * 4 + (gid >> 2);
+    int buf = 0;
+    if (n_tiles > 0) {
+        issue_cp(0, b_start);
+        cp_async_wait_sel<0>();
+    }
+    __syncthreads();
+
+    int64_t b0 = b_start;
+    for (int64_t ti = 0; ti < n_tiles; ++ti, b0 += b_step) {
+        const bool more = (ti + 1 < n_tiles);
+        if (more) issue_cp(1 - buf, b0 + b_step);
+        const uint16_t* keys = ksm + buf * FS_NB * FS_KS;
+#pragma unroll
+        for (int n0 = 0; n0 < FS_NB; n0 += FS_NC) {
+            float acc[FS_NC / 8][4] = {};
+#pragma unroll
+            for (int k = 0; k < IDX_DIM / 16; ++k) {
+#pragma unroll
+                for (int ng = 0; ng < FS_NC / 16; ++ng) {
+                    const int m_id = lane >> 3, r_id = lane & 7;
+                    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(
+                        keys + (n0 + ng * 16 + (m_id >> 1) * 8 + r_id) * FS_KS + k * 16 + (m_id & 1) * 8));
+                    uint32_t b0r, b1r, b2r, b3r;
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                 : "=r"(b0r), "=r"(b1r), "=r"(b2r), "=r"(b3r) : "r"(addr));
+                    mma_bf16_sel(acc[ng * 2 + 0], qa[k], b0r, b1r);
+                    mma_bf16_sel(acc[ng * 2 + 1], qa[k], b2r, b3r);
+                }
+            }
+#pragma unroll
+            for (int n = 0; n < FS_NC / 8; ++n) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float v = fmaxf(acc[n][j], 0.f);
+                    v += __shfl_xor_sync(0xffffffffu, v, 4);
+                    v += __shfl_xor_sync(0xffffffffu, v, 8);
+                    const int half = j >> 1;
+                    const int b = (int) b0 + n0 + n * 8 + lid * 2 + (j & 1);
+                    const float sc = v * inv_sqrt_d;
+                    if (((gid & 3) == 0) && (qrow[half] < rows) && (b < qnv[half]) &&
+                        (sc >= th_loc[half] || th_loc[half] < 0.f)) {
+                        const int ql_idx = ql0 + half * 2;
+                        const uint32_t ok = order_key(sc);
+                        const int p = atomicAdd(&s_cc[ql_idx], 1);
+                        if (ok > himax_loc[half]) {
+                            himax_loc[half] = ok;
+                            atomicMax(&s_himax[ql_idx], ok);
+                        }
+                        if (p < FS_CAP) {
+                            const size_t off = (size_t) ql_idx * FS_CAP + p;
+                            my_thi[off] = ok;
+                            my_tb[off] = b;
+                        }
+                        if (p == FS_CAP - 65) atomicOr(s_fmask, 1u << ql_idx);
+                    }
+                }
+            }
+        }
+        if (more) cp_async_wait_sel<0>();
+        __syncthreads();
+        uint32_t fm = *s_fmask;
+        __syncthreads();
+        if (fm) {
+            if (t == 0) *s_fmask = 0u;
+            __syncthreads();
+            while (fm) {
+                const int ql = __ffs(fm) - 1;
+                fm &= fm - 1;
+                const int qr = q0 + ql;
+                if (qr < rows) {
+                    int rn = s_rn[ql];
+                    const int nn = min(s_cc[ql], FS_CAP);
+                    float th = s_th[ql];
+                    const size_t rbase = ((size_t) qr * FS_S + stripe) * top_blocks;
+                    fs_select_fast_soa(run_hi_all + rbase, run_b_all + rbase, rn,
+                                       my_thi + (size_t) ql * FS_CAP, my_tb + (size_t) ql * FS_CAP, nn,
+                                       s_himax[ql], top_blocks, th, *sm_e, s_whi, s_wb);
+                    if (t == 0) { s_rn[ql] = rn; s_cc[ql] = 0; s_th[ql] = th; }
+                    __syncthreads();
+                }
+            }
+            th_loc[0] = s_th[ql0];
+            th_loc[1] = s_th[ql0 + 2];
+        }
+        buf = 1 - buf;
+    }
+
+    const int n_q_here = min(FS_QT, rows - q0);
+    for (int ql = 0; ql < n_q_here; ++ql) {
+        const int nn = min(s_cc[ql], FS_CAP);
+        if (nn == 0) continue;
+        const int qr = q0 + ql;
+        int rn = s_rn[ql];
+        float th = s_th[ql];
+        const size_t rbase = ((size_t) qr * FS_S + stripe) * top_blocks;
+        fs_select_fast_soa(run_hi_all + rbase, run_b_all + rbase, rn,
+                           my_thi + (size_t) ql * FS_CAP, my_tb + (size_t) ql * FS_CAP, nn,
+                           s_himax[ql], top_blocks, th, *sm_e, s_whi, s_wb);
+        if (t == 0) { s_rn[ql] = rn; s_cc[ql] = 0; }
+        __syncthreads();
+    }
+    if (t < FS_QT && (q0 + t < rows)) run_cnt[(size_t) (q0 + t) * FS_S + stripe] = s_rn[t];
+#endif
+}
+
+__global__ void __launch_bounds__(256)
+q4_qsa_fused_merge_emit_kernel(const uint32_t* __restrict__ run_hi_all, const int32_t* __restrict__ run_b_all,
+                               const int32_t* __restrict__ run_cnt,
+                               int32_t* __restrict__ sel_ids, int sel_cap, int32_t* __restrict__ sel_count,
+                               int top_blocks, int idx_block, long long pos, int rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int qi = blockIdx.x;
+    if (qi >= rows) return;
+    const int t = threadIdx.x, warp = t >> 5;
+    const int n_kv = (int) (pos + qi + 1), nv = n_kv / idx_block, n_tail = n_kv - nv * idx_block;
+    int32_t* out = sel_ids + (size_t) qi * sel_cap;
+    if (nv <= top_blocks) {
+        if (t == 0) sel_count[qi] = n_kv;
+        for (int j = t; j < n_kv; j += 256) out[j] = j;
+        return;
+    }
+
+    __shared__ FusedExactSM fsm;
+    __shared__ int32_t s_top[FS_K];
+    __shared__ int s_sc[FS_S];
+    if (t < FS_S) s_sc[t] = run_cnt[(size_t) qi * FS_S + t];
+    if (t == 0) { fsm.pref_hi = 0u; fsm.mask_hi = 0u; fsm.pref_lo = 0u; fsm.mask_lo = 0u; fsm.rem = top_blocks; fsm.sel = -1; }
+    __syncthreads();
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = t; i < 4 * 256; i += 256) (&fsm.temp.hist[0][0])[i] = 0;
+        __syncthreads();
+        const uint32_t pref = fsm.pref_hi, mask = fsm.mask_hi;
+        for (int s = 0; s < FS_S; ++s) {
+            const int cc = s_sc[s];
+            const uint32_t* hp = run_hi_all + ((size_t) qi * FS_S + s) * top_blocks;
+            for (int i = t; i < cc; i += 256) {
+                const uint32_t hi = hp[i];
+                if ((hi & mask) == pref) atomicAdd(&fsm.temp.hist[warp & 3][(hi >> shift) & 255u], 1);
+            }
+        }
+        __syncthreads();
+        int h = fsm.temp.hist[0][t] + fsm.temp.hist[1][t] + fsm.temp.hist[2][t] + fsm.temp.hist[3][t];
+        __syncthreads();
+        int total;
+        const int below = block_excl_scan_256(h, fsm.scan, total);
+        const int above = total - below - h;
+        const int rem = fsm.rem;
+        __syncthreads();
+        if (above < rem && above + h >= rem) {
+            fsm.pref_hi |= (uint32_t) t << shift;
+            fsm.mask_hi |= 255u << shift;
+            fsm.rem = rem - above;
+            fsm.sel = h;
+        }
+        __syncthreads();
+        if (fsm.sel == fsm.rem) break;
+    }
+    if (fsm.sel != fsm.rem) {
+        const uint32_t phi = fsm.pref_hi;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            for (int i = t; i < 4 * 256; i += 256) (&fsm.temp.hist[0][0])[i] = 0;
+            __syncthreads();
+            const uint32_t pref = fsm.pref_lo, mask = fsm.mask_lo;
+            for (int s = 0; s < FS_S; ++s) {
+                const int cc = s_sc[s];
+                const uint32_t* hp = run_hi_all + ((size_t) qi * FS_S + s) * top_blocks;
+                const int32_t* bp = run_b_all + ((size_t) qi * FS_S + s) * top_blocks;
+                for (int i = t; i < cc; i += 256) {
+                    if (hp[i] == phi) {
+                        const uint32_t lo = 0xffffffffu - (uint32_t) bp[i];
+                        if ((lo & mask) == pref) atomicAdd(&fsm.temp.hist[warp & 3][(lo >> shift) & 255u], 1);
+                    }
+                }
+            }
+            __syncthreads();
+            int h = fsm.temp.hist[0][t] + fsm.temp.hist[1][t] + fsm.temp.hist[2][t] + fsm.temp.hist[3][t];
+            __syncthreads();
+            int total;
+            const int below = block_excl_scan_256(h, fsm.scan, total);
+            const int above = total - below - h;
+            const int rem = fsm.rem;
+            __syncthreads();
+            if (above < rem && above + h >= rem) {
+                fsm.pref_lo |= (uint32_t) t << shift;
+                fsm.mask_lo |= 255u << shift;
+                fsm.rem = rem - above;
+                fsm.sel = h;
+            }
+            __syncthreads();
+            if (fsm.sel == fsm.rem) break;
+        }
+    }
+    const uint32_t phi = fsm.pref_hi, plo = fsm.pref_lo;
+    if (t == 0) fsm.wcnt = 0;
+    __syncthreads();
+    for (int s = 0; s < FS_S; ++s) {
+        const int cc = s_sc[s];
+        const uint32_t* hp = run_hi_all + ((size_t) qi * FS_S + s) * top_blocks;
+        const int32_t* bp = run_b_all + ((size_t) qi * FS_S + s) * top_blocks;
+        for (int i = t; i < cc; i += 256) {
+            const uint32_t hi = hp[i];
+            const int32_t b = bp[i];
+            if (hi > phi || (hi == phi && (0xffffffffu - (uint32_t) b) >= plo)) {
+                const int p = atomicAdd(&fsm.wcnt, 1);
+                if (p < top_blocks) s_top[p] = b;
+            }
+        }
+    }
+    __syncthreads();
+
+    extern __shared__ uint32_t ebits[];
+    const int words = (nv + 31) >> 5;
+    for (int i = t; i < words; i += 256) ebits[i] = 0u;
+    __syncthreads();
+    for (int i = t; i < top_blocks; i += 256) {
+        const int b = s_top[i];
+        atomicOr(&ebits[b >> 5], 1u << (b & 31));
+    }
+    __syncthreads();
+    const int per = (words + 255) >> 8;
+    const int w0 = t * per, w1 = min(words, w0 + per);
+    int c = 0;
+    for (int w = w0; w < w1; ++w) c += __popc(ebits[w]);
+    int total;
+    int run = block_excl_scan_256(c, fsm.scan, total);
+    for (int w = w0; w < w1; ++w) {
+        unsigned m = ebits[w];
+        while (m) {
+            const int bit = __ffs(m) - 1;
+            m &= m - 1;
+            const int b = (w << 5) + bit;
+            const int base = run * idx_block;
+            for (int k = 0; k < idx_block; ++k) out[base + k] = b * idx_block + k;
+            ++run;
+        }
+    }
+    const int head = top_blocks * idx_block;
+    for (int k = t; k < n_tail; k += 256) out[head + k] = nv * idx_block + k;
+    if (t == 0) sel_count[qi] = head + n_tail;
+#endif
+}
+
+}  // namespace
+
+bool q4_qsa_select_bf16_pool_can_run(size_t score_floats, int max_blocks, int top_blocks,
+                                     int idx_heads, int idx_dim, int idx_block, int rows) {
+    const int fmode = fused_select_mode();
+    if (fmode <= 0 || select_v2_mode() <= 0 || !q4_qsa_bf16_pool_supported()) return false;
+    if (rows < 32 || top_blocks != FS_K || idx_heads != IDX_HEADS || idx_dim != IDX_DIM || idx_block <= 0)
+        return false;
+    if (max_blocks <= 0) return false;
+    if (fmode == 1 && max_blocks <= 24576) return false;  // stock is faster below ~98K tokens
+    const size_t merge_smem = (size_t) ((max_blocks + 31) >> 5) * sizeof(uint32_t);
+    if (merge_smem > 48u * 1024u) return false;
+    if (score_floats * sizeof(float) < fs_need_bytes()) return false;
+    return true;
+}
+
+bool q4_qsa_select_bf16_pool(const float* idx_q, const uint16_t* idx_pool_bf16, float* score, size_t score_floats,
+                             int max_blocks, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+                             int top_blocks, int idx_heads, int idx_dim, int idx_block,
+                             int64_t pos, int rows, void* stream) {
+    if (!q4_qsa_select_bf16_pool_can_run(score_floats, max_blocks, top_blocks, idx_heads, idx_dim, idx_block, rows))
+        return false;
+    if (((reinterpret_cast<uintptr_t>(idx_q) | reinterpret_cast<uintptr_t>(idx_pool_bf16)) & 15u) != 0)
+        return false;
+    if (sel_cap < top_blocks * idx_block + idx_block - 1) return false;
+
+    const cudaStream_t st = cs(stream);
+    const size_t r_el = fs_run_elems();
+    const size_t t_el = fs_tmp_elems();
+    uint32_t* d_rhi = reinterpret_cast<uint32_t*>(score);
+    int32_t* d_rb = reinterpret_cast<int32_t*>(d_rhi + r_el);
+    uint32_t* d_thi = reinterpret_cast<uint32_t*>(d_rb + r_el);
+    int32_t* d_tb = reinterpret_cast<int32_t*>(d_thi + t_el);
+    int32_t* d_rcnt = d_tb + t_el;
+
+    constexpr int X_SMEM = 2 * FS_NB * FS_KS * (int) sizeof(uint16_t) + (int) sizeof(FusedExactSM) +
+                           FS_K * ((int) sizeof(uint32_t) + (int) sizeof(int32_t)) + 4 * FS_QT * 4 + 16;
+    static_assert(X_SMEM <= 48 * 1024, "q4_qsa_fused_select_bf16_kernel SMEM exceeds 48 KB");
+    const int merge_smem = ((max_blocks + 31) >> 5) * (int) sizeof(uint32_t);
+
+    for (int q0 = 0; q0 < rows; q0 += FS_SUB) {
+        const int m = std::min(FS_SUB, rows - q0);
+        const dim3 grid((unsigned) FS_S, (unsigned) ((m + FS_QT - 1) / FS_QT));
+        q4_qsa_fused_select_bf16_kernel<<<grid, FS_NW * 32, X_SMEM, st>>>(
+            idx_q + (size_t) q0 * IDX_HEADS * IDX_DIM, idx_pool_bf16,
+            d_rhi, d_rb, d_rcnt, d_thi, d_tb, max_blocks, top_blocks, idx_block, (long long) (pos + q0), m);
+        q4_qsa_fused_merge_emit_kernel<<<(unsigned) m, 256, merge_smem, st>>>(
+            d_rhi, d_rb, d_rcnt, sel_ids + (size_t) q0 * sel_cap, sel_cap, sel_count + q0,
+            top_blocks, idx_block, (long long) (pos + q0), m);
+    }
+    checked_launch("q4_qsa_select_bf16_pool");
+    return true;
+}
+
 }  // namespace strata::poly

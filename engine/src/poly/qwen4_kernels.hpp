@@ -706,6 +706,19 @@ bool q4_qsa_score_bf16_pool(const float* idx_q, const uint16_t* idx_pool_bf16, f
 bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
                     int top_blocks, int idx_block, int64_t pos, int rows, void* stream,
                     const long long* at = nullptr);
+
+/// True when fused BF16-TC QSA prompt scoring + exact top-512 (STRATA_QSA_FUSED_SELECT, default ON = 1 on SM80+)
+/// can run for this call using `score_floats` of existing scratch (zero extra VRAM, no score_ DRAM round-trip).
+/// Setting STRATA_QSA_FUSED_SELECT=2 forces it even below the default max_blocks > 24576 crossover (for testing).
+bool q4_qsa_select_bf16_pool_can_run(size_t score_floats, int max_blocks, int top_blocks,
+                                     int idx_heads, int idx_dim, int idx_block, int rows);
+
+/// Fused BF16-TC scoring + exact per-stripe running top-512 + ascending cell emit directly from idx_pool_bf16.
+/// Reuses `score` as 24 MiB L2-hot scratch (0 extra VRAM). Bit-exact with q4_qsa_score_bf16_pool + q4_qsa_topk_v2.
+bool q4_qsa_select_bf16_pool(const float* idx_q, const uint16_t* idx_pool_bf16, float* score, size_t score_floats,
+                              int max_blocks, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+                              int top_blocks, int idx_heads, int idx_dim, int idx_block,
+                              int64_t pos, int rows, void* stream);
 #endif
 
 #if !defined(STRATA_GPU_METAL)

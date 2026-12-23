@@ -668,6 +668,213 @@ gemm_cpasync_kernel(const __grid_constant__ CpArgs p) {
 #endif
 }
 
+// Fast 16-warp/4-warp q8_planes INT8 TC GEMM (STRATA_POLY_Q8_ILV, default ON on SM80+):
+//   - Preserves full 16 warps (128x128, r=128, 0 spills) / 4 warps (64x64, 2 CTAs/SM) latency hiding under real
+//     stage-ahead PCIe H2D contention (unlike 8w 255-reg which regressed +10% in 65K nsys).
+//   - Uses cp.async.cg for streaming int8 codes (avoids L1 pollution) and interleaves mt=0/mt=1 mma.sync.m16n8k32
+//     with I2F+fmaf scaling (hoisting s0x/s0y/s1x/s1y).
+template <int BT, int BR, int MIN_CTA>
+__global__ void __launch_bounds__((BT / 32) * (BR / 32) * 32, MIN_CTA)
+gemm_q8p_ilv_kernel(const __grid_constant__ CpArgs p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int WT = BT / 32;
+    constexpr int WR = BR / 32;
+    constexpr int NT = WT * WR * 32;
+    constexpr int WTOK = 32;
+    constexpr int WROW = 32;
+    constexpr int MT = 2;
+    constexpr int MR = 4;
+    constexpr int ACT_B = ST * BT * BK;
+    constexpr int WT_B = ST * BR * BK;
+    constexpr int ASC_B = ST * 4 * BT * static_cast<int>(sizeof(float));
+
+    extern __shared__ __align__(128) unsigned char raw[];
+    unsigned char* act = raw;
+    unsigned char* wt = raw + ACT_B;
+    float* asc = reinterpret_cast<float*>(wt + WT_B);
+    __half* wsc = reinterpret_cast<__half*>(reinterpret_cast<unsigned char*>(asc) + ASC_B);
+
+    constexpr int G = 8;
+    const int gsz = G * p.tok_tiles;
+    const int grp = static_cast<int>(blockIdx.x) / gsz;
+    const int rem = static_cast<int>(blockIdx.x) - grp * gsz;
+    const int rg = (grp + 1) * G <= p.total_tiles ? G : (p.total_tiles - grp * G);
+    const int rt = grp * G + rem % rg;
+    const int tt = rem / rg;
+    int si = 0;
+    for (int i = 1; i < p.nseg; ++i) {
+        if (rt >= p.seg[i].tile0) si = i;
+    }
+    const CpSeg& seg = p.seg[si];
+    const int row0 = (rt - seg.tile0) * BR;
+    const int tok0 = tt * BT;
+    const int full_kt = p.k_blocks >> 2;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int wtk = warp / WR;
+    const int wrw = warp % WR;
+    const int am = lane >> 3;
+    const int a_row = (lane & 7) + ((am & 1) << 3);
+    const int a_col = (am >> 1) * 16;
+    const int b_row = (lane & 7) + ((am >> 1) << 3);
+    const int b_col = (am & 1) * 16;
+    const int g = lane >> 2;
+    const int c2 = 2 * (lane & 3);
+    const int t_off = wtk * WTOK + g;
+    const int r_off = wrw * WROW + c2;
+
+    auto issue = [&](int kt) {
+        const int st = kt & 1;
+        unsigned char* act_st = act + st * BT * BK;
+        unsigned char* wt_st = wt + st * BR * BK;
+        float* asc_st = asc + st * 4 * BT;
+        __half* wsc_st = wsc + st * 4 * BR;
+        constexpr int ACT_ITERS = (BT * 8) / NT;
+#pragma unroll
+        for (int i = 0; i < ACT_ITERS; ++i) {
+            const int id = tid + i * NT;
+            const int row = id >> 3;
+            const int byte = (id & 7) << 4;
+            const bool ok = (tok0 + row < p.ntok);
+            const size_t off = ok ? (static_cast<size_t>(tok0 + row) * static_cast<size_t>(p.k_cols) +
+                                     static_cast<size_t>(kt * BK + byte))
+                                  : 0u;
+            cp16_cg_zfill(act_st + sw(row, byte), p.act_codes + off, ok);
+        }
+        constexpr int WT_ITERS = (BR * 8) / NT;
+#pragma unroll
+        for (int i = 0; i < WT_ITERS; ++i) {
+            const int id = tid + i * NT;
+            const int row = id >> 3;
+            const int byte = (id & 7) << 4;
+            const bool ok = (row0 + row < seg.rows);
+            const size_t off = ok ? (static_cast<size_t>(row0 + row) * static_cast<size_t>(p.k_cols) +
+                                     static_cast<size_t>(kt * BK + byte))
+                                  : 0u;
+            cp16_cg_zfill(wt_st + sw(row, byte), seg.w_codes + off, ok);
+        }
+        if (tid < BT) {
+            constexpr int PER_KS = BT / 4;
+            const int ks = tid / PER_KS;
+            const int off_a = (tid % PER_KS) * 4;
+            const size_t soff = static_cast<size_t>(kt * 4 + ks) * static_cast<size_t>(p.a_sc_ld) +
+                                static_cast<size_t>(tok0 + off_a);
+            cp16_zfill(asc_st + ks * BT + off_a, p.a_scale + soff, true);
+        }
+        if (tid < BR / 2) {
+            constexpr int PER_KS = BR / 8;
+            const int ks = tid / PER_KS;
+            const int off_w = (tid % PER_KS) * 8;
+            const size_t soff = static_cast<size_t>(kt * 4 + ks) * static_cast<size_t>(seg.w_sc_ld) +
+                                static_cast<size_t>(row0 + off_w);
+            cp16_zfill(wsc_st + ks * BR + off_w, seg.w_scale + soff, true);
+        }
+    };
+
+    float acc[MT][MR][4] = {};
+    if (full_kt > 0) {
+        issue(0);
+        cp_commit();
+        cp_wait<0>();
+        __syncthreads();
+    }
+    for (int kt = 0; kt < full_kt; ++kt) {
+        const bool has_next = (kt + 1 < full_kt);
+        if (has_next) {
+            issue(kt + 1);
+            cp_commit();
+        }
+        const int st = kt & 1;
+        const unsigned char* as = act + st * BT * BK;
+        const unsigned char* ws = wt + st * BR * BK;
+        const float* a_sc = asc + st * 4 * BT;
+        const __half* w_sc = wsc + st * 4 * BR;
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            unsigned a[2][4], b[MR][2];
+#pragma unroll
+            for (int m2 = 0; m2 < MR; m2 += 2) {
+                ldsm4(b[m2][0], b[m2][1], b[m2 + 1][0], b[m2 + 1][1],
+                      su(ws + sw(wrw * WROW + m2 * 8 + b_row, ks * 32 + b_col)));
+            }
+            ldsm4(a[0][0], a[0][1], a[0][2], a[0][3], su(as + sw(wtk * WTOK + a_row, ks * 32 + a_col)));
+            ldsm4(a[1][0], a[1][1], a[1][2], a[1][3], su(as + sw(wtk * WTOK + 16 + a_row, ks * 32 + a_col)));
+            int c0[MR][4], c1[MR][4];
+#pragma unroll
+            for (int mr = 0; mr < MR; ++mr) {
+                mma_s8(c0[mr][0], c0[mr][1], c0[mr][2], c0[mr][3],
+                       a[0][0], a[0][1], a[0][2], a[0][3], b[mr][0], b[mr][1]);
+            }
+            const __half* wr = w_sc + ks * BR + r_off;
+            const float* ar = a_sc + ks * BT + t_off;
+            float2 db[MR];
+#pragma unroll
+            for (int mr = 0; mr < MR; ++mr) {
+                db[mr] = __half22float2(*reinterpret_cast<const __half2*>(wr + mr * 8));
+            }
+            const float da0 = ar[0], da1 = ar[8];
+#pragma unroll
+            for (int mr = 0; mr < MR; ++mr) {
+                mma_s8(c1[mr][0], c1[mr][1], c1[mr][2], c1[mr][3],
+                       a[1][0], a[1][1], a[1][2], a[1][3], b[mr][0], b[mr][1]);
+            }
+#pragma unroll
+            for (int mr = 0; mr < MR; ++mr) {
+                const float s0x = da0 * db[mr].x, s0y = da0 * db[mr].y;
+                const float s1x = da1 * db[mr].x, s1y = da1 * db[mr].y;
+                acc[0][mr][0] = fmaf(static_cast<float>(c0[mr][0]), s0x, acc[0][mr][0]);
+                acc[0][mr][1] = fmaf(static_cast<float>(c0[mr][1]), s0y, acc[0][mr][1]);
+                acc[0][mr][2] = fmaf(static_cast<float>(c0[mr][2]), s1x, acc[0][mr][2]);
+                acc[0][mr][3] = fmaf(static_cast<float>(c0[mr][3]), s1y, acc[0][mr][3]);
+            }
+            const float da2 = ar[16], da3 = ar[24];
+#pragma unroll
+            for (int mr = 0; mr < MR; ++mr) {
+                const float s0x = da2 * db[mr].x, s0y = da2 * db[mr].y;
+                const float s1x = da3 * db[mr].x, s1y = da3 * db[mr].y;
+                acc[1][mr][0] = fmaf(static_cast<float>(c1[mr][0]), s0x, acc[1][mr][0]);
+                acc[1][mr][1] = fmaf(static_cast<float>(c1[mr][1]), s0y, acc[1][mr][1]);
+                acc[1][mr][2] = fmaf(static_cast<float>(c1[mr][2]), s1x, acc[1][mr][2]);
+                acc[1][mr][3] = fmaf(static_cast<float>(c1[mr][3]), s1y, acc[1][mr][3]);
+            }
+        }
+        if (has_next) {
+            cp_wait<0>();
+            __syncthreads();
+        }
+    }
+
+    const float sc = seg.out_scale;
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int tk = tok0 + t_off + mt * 16 + h * 8;
+            if (tk >= p.ntok) continue;
+#pragma unroll
+            for (int mr = 0; mr < MR; ++mr) {
+                const int r = row0 + r_off + mr * 8;
+                if (r < seg.rows) {
+                    const float v0 = (sc == 1.0f) ? acc[mt][mr][2 * h] : acc[mt][mr][2 * h] * sc;
+                    const float v1 = (sc == 1.0f) ? acc[mt][mr][2 * h + 1] : acc[mt][mr][2 * h + 1] * sc;
+                    store_pair(seg.dst, tk, seg.ld, r, seg.rows, v0, v1, p.epi);
+                }
+            }
+        }
+    }
+#endif
+}
+
+bool q8_ilv_enabled() noexcept {
+    static const bool on = []() {
+        const char* v = std::getenv("STRATA_POLY_Q8_ILV");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+
 // ---- Optional SM90+/SM120 TMA kernel for pre-unpacked q8_planes (guarded cleanly for CUDA 12.4 sm_75;89) ----
 
 #if defined(STRATA_PREFILL_Q8_HAVE_TMA_HDR)
@@ -1314,11 +1521,41 @@ bool gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     const unsigned grid = static_cast<unsigned>(p.tok_tiles * p.total_tiles);
 
     if (use_128) {
+        if (q8_ilv_enabled() && (w_cols & 127) == 0 && (p.a_sc_ld & 3) == 0) {
+            bool all_wsc_ok = true;
+            for (int i = 0; i < nseg; ++i)
+                if ((p.seg[i].w_sc_ld & 7) != 0) all_wsc_ok = false;
+            if (all_wsc_ok) {
+                static std::atomic<bool> done128_ilv[64];
+                if (opt_in_smem_once(dev, done128_ilv, gemm_q8p_ilv_kernel<128, 128, 1>,
+                                     cp_smem_bytes<128, 128, 0>())) {
+                    gemm_q8p_ilv_kernel<128, 128, 1>
+                        <<<grid, 512, cp_smem_bytes<128, 128, 0>(), cs(stream)>>>(p);
+                    ck("gemm_q8p_ilv_128");
+                    return true;
+                }
+            }
+        }
         static std::atomic<bool> done128[64];
         if (!opt_in_smem_once(dev, done128, gemm_cpasync_kernel<128, 128, 0>, cp_smem_bytes<128, 128, 0>()))
             return false;
         gemm_cpasync_kernel<128, 128, 0><<<grid, 512, cp_smem_bytes<128, 128, 0>(), cs(stream)>>>(p);
     } else {
+        if (q8_ilv_enabled() && (w_cols & 127) == 0 && (p.a_sc_ld & 3) == 0) {
+            bool all_wsc_ok = true;
+            for (int i = 0; i < nseg; ++i)
+                if ((p.seg[i].w_sc_ld & 7) != 0) all_wsc_ok = false;
+            if (all_wsc_ok) {
+                static std::atomic<bool> done64_ilv[64];
+                if (opt_in_smem_once(dev, done64_ilv, gemm_q8p_ilv_kernel<64, 64, 2>,
+                                     cp_smem_bytes<64, 64, 0>())) {
+                    gemm_q8p_ilv_kernel<64, 64, 2>
+                        <<<grid, 128, cp_smem_bytes<64, 64, 0>(), cs(stream)>>>(p);
+                    ck("gemm_q8p_ilv_64");
+                    return true;
+                }
+            }
+        }
         static std::atomic<bool> done64[64];
         if (!opt_in_smem_once(dev, done64, gemm_cpasync_kernel<64, 64, 0>, cp_smem_bytes<64, 64, 0>()))
             return false;

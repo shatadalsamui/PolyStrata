@@ -1868,6 +1868,293 @@ bool i8m_launch_k64(const I8mCard& card, int dev, cudaStream_t s, const uint8_t*
         return false;
     }
 }
+template <int NJ, int WR>
+constexpr size_t i8m_q6k_direct_bytes() {
+    constexpr int MT = 16 * NJ;
+    constexpr int RW = 60;  // 240 B/row (up to 15 B alignment + 210 B Q6_K)
+    return (size_t) (WR * RW + 2 * MT * 16 + MT * 12 + MT) * 4;
+}
+
+__device__ __forceinline__ uint32_t i8m_q6k_ld_u32_2(const uint8_t* p) {
+    return (uint32_t) (*(const uint16_t*) p) | ((uint32_t) (*(const uint16_t*) (p + 2)) << 16);
+}
+
+__device__ __forceinline__ float i8m_q6k_ld_h16(const uint8_t* p) {
+    const uint16_t u = (uint16_t) p[0] | ((uint16_t) p[1] << 8);
+    return __half2float(__ushort_as_half(u));
+}
+
+// Direct-from-s_raw Q6_K (T == 14) INT8 Tensor Core kernel for CUDA SM80+ (STRATA_I8M_Q6K_DIRECT, default ON):
+//   - Eliminates s_w decoded-weight SMEM buffer and s_xs (Q6_K has no min term).
+//   - WR=64, NJ=4 (MT=64), 4 warps (128 threads), 2 CTAs/SM, 26.25 KiB SMEM -> matches avg 64 tok/expert.
+//   - Sub-blocks execute in exact ib=0..7 order with m16n8k16 -> bit-identical to i8m_kernel<14>.
+template <int NJ, int WR>
+__global__ void __launch_bounds__((WR / 16) * 32, 2)
+i8m_q6k_direct_kernel(const uint8_t* __restrict__ W, size_t mat_bytes, size_t row_bytes, int n_out, int K,
+                      const uint8_t* __restrict__ X, const float* __restrict__ XD,
+                      const int32_t* __restrict__ bounds, int ch_per_e, const int32_t* __restrict__ ids,
+                      const int32_t* __restrict__ from, const long long* __restrict__ at,
+                      float* __restrict__ Y, long long ldy,
+                      const uint32_t* __restrict__ tiles, const int32_t* __restrict__ n_tiles) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int NW = WR / 16;
+    constexpr int NT = NW * 32;
+    constexpr int MT = 16 * NJ;
+    constexpr int NJW = 2 * NJ;
+    constexpr int RB = 210;
+    constexpr int RW = 60;
+    constexpr int NP = RW / 4;
+    constexpr int XLD = 16;
+    constexpr int SLD = 12;
+
+    extern __shared__ uint4 i8m_q6k_dyn[];
+    uint32_t* const s_raw = (uint32_t*) i8m_q6k_dyn;
+    uint32_t* const s_x = s_raw + WR * RW;
+    float* const s_xd = (float*) (s_x + 2 * MT * XLD);
+    int* const s_id = (int*) (s_xd + MT * SLD);
+
+    int e = 0, ch = 0;
+    if (tiles) {
+        if ((int) blockIdx.y >= *n_tiles) return;
+        const uint32_t pk = tiles[blockIdx.y];
+        e = (int) (pk & 0xFFFFu);
+        ch = (int) (pk >> 16);
+    } else {
+        e = blockIdx.y / ch_per_e;
+        ch = blockIdx.y % ch_per_e;
+    }
+    const int c0 = bounds[e] + ch * MT, r1 = bounds[e + 1];
+    if (c0 >= r1) return;
+    const int ntok = min(MT, r1 - c0);
+    const int n0 = blockIdx.x * WR;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, tg = lane & 3;
+    const int i0 = warp * 16;
+    const uint8_t* const mat = W + (at ? (size_t) at[e] : (size_t) e * mat_bytes);
+    const uint8_t* const end = mat + (size_t) n_out * row_bytes;
+
+    if (tid < MT) s_id[tid] = tid < ntok ? (ids ? ids[c0 + tid] : c0 + tid) : -1;
+
+    float acc[NJW][4];
+#pragma unroll
+    for (int n = 0; n < NJW; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
+
+    const auto issue_w = [&](int S) {
+        for (int i = tid; i < WR * NP; i += NT) {
+            const int r = i / NP, c = i - r * NP;
+            const uint8_t* const row_at = mat + (size_t) (n0 + r) * row_bytes + (size_t) S * RB;
+            const uint8_t* const pc = (const uint8_t*) ((uintptr_t) row_at & ~(uintptr_t) 15) + 16 * c;
+            const bool ok = (n0 + r < n_out) && (pc < row_at + RB);
+            const int sz = !ok ? 0 : (end - pc < 16 ? (int) (end - pc) : 16);
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                         ::"r"((uint32_t) __cvta_generic_to_shared(s_raw + r * RW + 4 * c)),
+                           "l"(ok ? pc : W), "r"(sz) : "memory");
+        }
+    };
+    const auto issue_sc = [&](int S) {
+        const int kb = S * 8;
+        for (int i = tid; i < MT * 2; i += NT) {
+            const int tok = i >> 1, c = i & 1;
+            const bool ok = tok < ntok && (kb + c * 4) < (K / 32);
+            const int xr = ok ? (from ? from[c0 + tok] : c0 + tok) : 0;
+            i8m_k64_cp16(s_xd + tok * SLD + c * 4, XD + (size_t) xr * (K / 32) + kb + c * 4, ok);
+        }
+    };
+    const auto issue_x = [&](int k_col, int xbuf) {
+        uint32_t* sx = s_x + xbuf * MT * XLD;
+        for (int i = tid; i < MT * 4; i += NT) {
+            const int tok = i >> 2, c = i & 3;
+            const bool ok = tok < ntok && (k_col + c * 16) < K;
+            const int xr = ok ? (from ? from[c0 + tok] : c0 + tok) : 0;
+            i8m_k64_cp16(sx + i8m_k64_swz64(tok, c), X + (size_t) xr * K + k_col + c * 16, ok);
+        }
+    };
+
+    const int stages = (K + 255) / 256;
+    const int n_pairs = stages * 4;
+    issue_w(0);
+    issue_sc(0);
+    issue_x(0, 0);
+    i8m_k64_commit();
+
+    const int rl = i0 + g, rh = rl + 8;
+    const bool okl = (n0 + rl < n_out), okh = (n0 + rh < n_out);
+
+    for (int S = 0; S < stages; ++S) {
+        const bool next_s = (S + 1 < stages);
+        const uintptr_t atl = (uintptr_t) (mat + (size_t) (n0 + rl) * row_bytes + (size_t) S * RB);
+        const uintptr_t ath = (uintptr_t) (mat + (size_t) (n0 + rh) * row_bytes + (size_t) S * RB);
+        const uint8_t* p0 = (const uint8_t*) (s_raw + rl * RW) + (atl & 15);
+        const uint8_t* p1 = (const uint8_t*) (s_raw + rh * RW) + (ath & 15);
+        float d0 = 0.0f, d1 = 0.0f;
+        uint32_t sc0_w[4] = {}, sc1_w[4] = {};
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            const int p = S * 4 + sub;
+            const int xb = p & 1;
+            i8m_k64_wait0();
+            __syncthreads();
+            if (p + 1 < n_pairs) {
+                issue_x((p + 1) * 64, xb ^ 1);
+                i8m_k64_commit();
+            }
+            if (sub == 0) {
+                d0 = okl ? i8m_q6k_ld_h16(p0 + 208) : 0.0f;
+                d1 = okh ? i8m_q6k_ld_h16(p1 + 208) : 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    sc0_w[i] = okl ? i8m_q6k_ld_u32_2(p0 + 192 + 4 * i) : 0u;
+                    sc1_w[i] = okh ? i8m_q6k_ld_u32_2(p1 + 192 + 4 * i) : 0u;
+                }
+            }
+            const int h = sub >> 1;
+            const int k4e = sub & 1;
+            const int ib0 = 2 * sub;
+            const int nib_sh = k4e * 4;
+            const int ql_base = 64 * h;
+            const int qh_base = 128 + 32 * h;
+            const int qh_sh0 = k4e * 4;
+            const int qh_sh1 = qh_sh0 + 2;
+            const int o4 = 4 * tg;
+            const uint32_t ql0_l0 = okl ? i8m_q6k_ld_u32_2(p0 + ql_base + o4) : 0u;
+            const uint32_t ql0_l1 = okl ? i8m_q6k_ld_u32_2(p0 + ql_base + o4 + 16) : 0u;
+            const uint32_t ql1_l0 = okl ? i8m_q6k_ld_u32_2(p0 + ql_base + 32 + o4) : 0u;
+            const uint32_t ql1_l1 = okl ? i8m_q6k_ld_u32_2(p0 + ql_base + 32 + o4 + 16) : 0u;
+            const uint32_t qh_l0  = okl ? i8m_q6k_ld_u32_2(p0 + qh_base + o4) : 0u;
+            const uint32_t qh_l1  = okl ? i8m_q6k_ld_u32_2(p0 + qh_base + o4 + 16) : 0u;
+            const uint32_t ql0_h0 = okh ? i8m_q6k_ld_u32_2(p1 + ql_base + o4) : 0u;
+            const uint32_t ql0_h1 = okh ? i8m_q6k_ld_u32_2(p1 + ql_base + o4 + 16) : 0u;
+            const uint32_t ql1_h0 = okh ? i8m_q6k_ld_u32_2(p1 + ql_base + 32 + o4) : 0u;
+            const uint32_t ql1_h1 = okh ? i8m_q6k_ld_u32_2(p1 + ql_base + 32 + o4 + 16) : 0u;
+            const uint32_t qh_h0  = okh ? i8m_q6k_ld_u32_2(p1 + qh_base + o4) : 0u;
+            const uint32_t qh_h1  = okh ? i8m_q6k_ld_u32_2(p1 + qh_base + o4 + 16) : 0u;
+            auto cvt = [](uint32_t ql, uint32_t qh, int ns, int hs) -> uint32_t {
+                const uint32_t lo = (ql >> ns) & 0x0F0F0F0Fu;
+                const uint32_t hi = ((qh >> hs) & 0x03030303u) << 4;
+                return (((lo | hi) | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+            };
+            const uint32_t A0[4] = {
+                cvt(ql0_l0, qh_l0, nib_sh, qh_sh0), cvt(ql0_h0, qh_h0, nib_sh, qh_sh0),
+                cvt(ql0_l1, qh_l1, nib_sh, qh_sh0), cvt(ql0_h1, qh_h1, nib_sh, qh_sh0)
+            };
+            const uint32_t A1[4] = {
+                cvt(ql1_l0, qh_l0, nib_sh, qh_sh1), cvt(ql1_h0, qh_h0, nib_sh, qh_sh1),
+                cvt(ql1_l1, qh_l1, nib_sh, qh_sh1), cvt(ql1_h1, qh_h1, nib_sh, qh_sh1)
+            };
+            const uint32_t sw0 = sc0_w[sub], sw1 = sc1_w[sub];
+            const float w00 = d0 * (float) (int8_t) (sw0 & 255u);
+            const float w01 = d0 * (float) (int8_t) ((sw0 >> 8) & 255u);
+            const float w02 = d0 * (float) (int8_t) ((sw0 >> 16) & 255u);
+            const float w03 = d0 * (float) (int8_t) ((sw0 >> 24) & 255u);
+            const float w10 = d1 * (float) (int8_t) (sw1 & 255u);
+            const float w11 = d1 * (float) (int8_t) ((sw1 >> 8) & 255u);
+            const float w12 = d1 * (float) (int8_t) ((sw1 >> 16) & 255u);
+            const float w13 = d1 * (float) (int8_t) ((sw1 >> 24) & 255u);
+
+            const uint32_t* const sx = s_x + xb * MT * XLD;
+            const int b_tok_base = lane & 7;
+            const int b_c16 = (lane >> 4) * 2 + ((lane >> 3) & 1);
+#pragma unroll
+            for (int n = 0; n < NJW; ++n) {
+                const int j0 = 8 * n;
+                if (j0 >= ntok) break;
+                uint32_t B[4];
+                i8m_ldsm4(B, sx + i8m_k64_swz64(b_tok_base + j0, b_c16));
+                const int tk0 = j0 + 2 * tg;
+                const float x00 = s_xd[tk0 * SLD + ib0], x01 = s_xd[(tk0 + 1) * SLD + ib0];
+                const float x10 = s_xd[tk0 * SLD + ib0 + 1], x11 = s_xd[(tk0 + 1) * SLD + ib0 + 1];
+                int c0r[4] = {0, 0, 0, 0}, c1r[4] = {0, 0, 0, 0}, c2r[4] = {0, 0, 0, 0}, c3r[4] = {0, 0, 0, 0};
+                i8m_mma16(c0r, A0[0], A0[1], B[0]);
+                i8m_mma16(c1r, A0[2], A0[3], B[1]);
+                i8m_mma16(c2r, A1[0], A1[1], B[2]);
+                i8m_mma16(c3r, A1[2], A1[3], B[3]);
+                acc[n][0] = fmaf((float) c0r[0], w00 * x00, acc[n][0]);
+                acc[n][1] = fmaf((float) c0r[1], w00 * x01, acc[n][1]);
+                acc[n][2] = fmaf((float) c0r[2], w10 * x00, acc[n][2]);
+                acc[n][3] = fmaf((float) c0r[3], w10 * x01, acc[n][3]);
+                acc[n][0] = fmaf((float) c1r[0], w01 * x00, acc[n][0]);
+                acc[n][1] = fmaf((float) c1r[1], w01 * x01, acc[n][1]);
+                acc[n][2] = fmaf((float) c1r[2], w11 * x00, acc[n][2]);
+                acc[n][3] = fmaf((float) c1r[3], w11 * x01, acc[n][3]);
+                acc[n][0] = fmaf((float) c2r[0], w02 * x10, acc[n][0]);
+                acc[n][1] = fmaf((float) c2r[1], w02 * x11, acc[n][1]);
+                acc[n][2] = fmaf((float) c2r[2], w12 * x10, acc[n][2]);
+                acc[n][3] = fmaf((float) c2r[3], w12 * x11, acc[n][3]);
+                acc[n][0] = fmaf((float) c3r[0], w03 * x10, acc[n][0]);
+                acc[n][1] = fmaf((float) c3r[1], w03 * x11, acc[n][1]);
+                acc[n][2] = fmaf((float) c3r[2], w13 * x10, acc[n][2]);
+                acc[n][3] = fmaf((float) c3r[3], w13 * x11, acc[n][3]);
+            }
+            if (sub == 3 && next_s) {
+                __syncthreads();
+                issue_w(S + 1);
+                issue_sc(S + 1);
+                i8m_k64_commit();
+            }
+        }
+    }
+
+#pragma unroll
+    for (int n = 0; n < NJW; ++n) {
+        const int j0 = 8 * n;
+        if (j0 >= ntok) break;
+#pragma unroll
+        for (int l = 0; l < 2; ++l) {
+            const int id = s_id[j0 + 2 * tg + l];
+            if (id < 0) continue;
+            float* out = Y + (size_t) id * (size_t) ldy;
+            const int ia = n0 + i0 + g;
+            if (ia < n_out) out[ia] = acc[n][l];
+            if (ia + 8 < n_out) out[ia + 8] = acc[n][2 + l];
+        }
+    }
+#else
+    (void) W; (void) mat_bytes; (void) row_bytes; (void) n_out; (void) K;
+    (void) X; (void) XD; (void) bounds; (void) ch_per_e;
+    (void) ids; (void) from; (void) at; (void) Y; (void) ldy; (void) tiles; (void) n_tiles;
+#endif
+}
+
+bool i8m_launch_q6k_direct(const I8mCard& card, int dev, cudaStream_t s, const uint8_t* W, size_t mat_bytes,
+                           size_t row_bytes, int n_out, int K, const uint8_t* X, const float* XD,
+                           const int32_t* bounds, int n_mats, int max_rows, const int32_t* ids,
+                           const int32_t* from, const long long* at, float* Y, long long ldy, int64_t total_rows) {
+    constexpr int NJ = 4, WR = 64, MT = 16 * NJ;
+    constexpr size_t bytes = i8m_q6k_direct_bytes<NJ, WR>();
+    if (bytes > card.shared) return false;
+    const long long ch = (max_rows + MT - 1) / MT, gy = (long long) n_mats * ch;
+    if (gy > 65535) return false;
+    static const bool compact_on = [] { const char* v = std::getenv("STRATA_I8M_COMPACT"); return v == nullptr || v[0] != '0'; }();
+    const uint32_t* d_tiles = nullptr;
+    const int32_t* d_ntiles = nullptr;
+    long long launch_gy = gy;
+    if (compact_on && total_rows > 0 && ch > 1 && gy >= 512 && n_mats <= 65535 && ch <= 65535) {
+        const long long upper = std::min<long long>(gy, (total_rows / MT) + n_mats);
+        if (upper * 2 <= gy) {
+            uint32_t* tb = nullptr;
+            int32_t* nb = nullptr;
+            if (i8m_compact_buf(dev, (int) upper, tb, nb)) {
+                i8m_build_tiles_kernel<<<1, 256, 0, s>>>(bounds, n_mats, MT, tb, nb, (int) upper);
+                if (cudaGetLastError() == cudaSuccess) {
+                    d_tiles = tb;
+                    d_ntiles = nb;
+                    launch_gy = upper;
+                }
+            }
+        }
+    }
+    static bool attr[64];
+    if (!attr[dev]) {
+        (void) cudaFuncSetAttribute(i8m_q6k_direct_kernel<NJ, WR>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
+        attr[dev] = true;
+    }
+    const dim3 grid((unsigned) ((n_out + WR - 1) / WR), (unsigned) launch_gy);
+    i8m_q6k_direct_kernel<NJ, WR><<<grid, (WR / 16) * 32, bytes, s>>>(
+        W, mat_bytes, row_bytes, n_out, K, X, XD, bounds, (int) ch, ids, from, at, Y, ldy, d_tiles, d_ntiles);
+    return cudaGetLastError() == cudaSuccess;
+}
 #endif
 
 // the tile as wide in activation rows as the launch's rows need, of what the card has the shared memory for
@@ -1894,6 +2181,18 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
                 : i8m_launch_k64<T, 0>(card, dev, s, W, mat_bytes, row_bytes, n_out, K, X, XD, XS, bounds, n_mats,
                                        max_rows, ids, from, at, Y, ldy, total_rows);
             if (ok) return true;
+        }
+    }
+    if constexpr (T == 14) {
+        static const bool q6k_dir_on = [] {
+            const char* v = std::getenv("STRATA_I8M_Q6K_DIRECT");
+            return !(v && v[0] == '0');
+        }();
+        if (q6k_dir_on && card.arch >= 800 && max_rows > 32 && n_out >= 64 && K >= 256 && K % 256 == 0 &&
+            (uintptr_t) W % 2 == 0 && (uintptr_t) X % 16 == 0 && (uintptr_t) XD % 16 == 0) {
+            if (i8m_launch_q6k_direct(card, dev, s, W, mat_bytes, row_bytes, n_out, K, X, XD, bounds, n_mats,
+                                      max_rows, ids, from, at, Y, ldy, total_rows))
+                return true;
         }
     }
 #endif

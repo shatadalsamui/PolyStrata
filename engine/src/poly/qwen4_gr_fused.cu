@@ -42,6 +42,7 @@ namespace {
 
 constexpr int kTypeF16_Id  = 1;
 constexpr int kTypeQ8_0_Id = 8;
+constexpr int kTypeQ8Planes_Id = 1002;
 constexpr int kTypeQ6_K_Id = 14;
 constexpr int kTypeBF16_Id = 30;
 
@@ -201,7 +202,7 @@ q4_gr_fused_down_kernel(const void* __restrict__ w_down,
     const float inv_hc = 1.0f / static_cast<float>(hc);
     const float inv_n_embd = 1.0f / static_cast<float>(n_embd);
 
-    constexpr bool kQuantAct = (WT == kTypeQ8_0_Id || WT == kTypeQ6_K_Id);
+    constexpr bool kQuantAct = (WT == kTypeQ8_0_Id || WT == kTypeQ8Planes_Id || WT == kTypeQ6_K_Id);
     int8_t* s_xq_q = kQuantAct ? reinterpret_cast<int8_t*>(smem_raw) : nullptr;
     float*  s_xq_d = kQuantAct ? reinterpret_cast<float*>(smem_raw + static_cast<size_t>(rows) * n_embd) : nullptr;
     float*  s_xn   = kQuantAct ? nullptr : reinterpret_cast<float*>(smem_raw);
@@ -306,6 +307,34 @@ q4_gr_fused_down_kernel(const void* __restrict__ w_down,
                         const int* xqs = reinterpret_cast<const int*>(s_xq_q + static_cast<size_t>(t) * n_embd + (b << 5));
                         int sumi = STRATA_DP4A(v0, xqs[iqs], 0);
                         sumi = STRATA_DP4A(v1, xqs[iqs + 1], sumi);
+                        acc[t] = fmaf(dw * s_xq_d[static_cast<size_t>(t) * nb_stream + b], static_cast<float>(sumi), acc[t]);
+                    }
+                }
+            }
+        } else if constexpr (WT == kTypeQ8Planes_Id) {
+            const size_t row_nb = static_cast<size_t>(hc_dim >> 5);
+            const bool is_inj = (w_inj != nullptr && row >= hc_lr);
+            const int r_loc_w = is_inj ? (row - hc_lr) : row;
+            const int n_mat_rows = is_inj ? (n_out - hc_lr) : (w_inj != nullptr ? hc_lr : n_out);
+            const uint8_t* mat = static_cast<const uint8_t*>(is_inj ? w_inj : w_down);
+            const int8_t* w_codes = reinterpret_cast<const int8_t*>(mat) + static_cast<size_t>(r_loc_w) * hc_dim;
+            const __half* w_sc = reinterpret_cast<const __half*>(mat + static_cast<size_t>(n_mat_rows) * hc_dim) +
+                                 static_cast<size_t>(r_loc_w) * row_nb;
+            const int8_t* c_ptr = w_codes + static_cast<size_t>(c) * n_embd;
+            const __half* s_ptr = w_sc + static_cast<size_t>(c) * nb_stream;
+            const int n_pairs = nb_stream << 2;
+#pragma unroll 4
+            for (int p = tid64; p < n_pairs; p += 64) {
+                const int b = p >> 2;
+                const int iqs = (p & 3) << 1;
+                const int2 wv = *reinterpret_cast<const int2*>(c_ptr + (b << 5) + (iqs << 2));
+                const float dw = __half2float(__ldg(s_ptr + b));
+#pragma unroll
+                for (int t = 0; t < MAX_T; ++t) {
+                    if (t < rows) {
+                        const int* xqs = reinterpret_cast<const int*>(s_xq_q + static_cast<size_t>(t) * n_embd + (b << 5));
+                        int sumi = STRATA_DP4A(wv.x, xqs[iqs], 0);
+                        sumi = STRATA_DP4A(wv.y, xqs[iqs + 1], sumi);
                         acc[t] = fmaf(dw * s_xq_d[static_cast<size_t>(t) * nb_stream + b], static_cast<float>(sumi), acc[t]);
                     }
                 }
@@ -718,7 +747,7 @@ void launch_up_t(int rows, bool apply, bool quant, const void* w_up, const QB* l
 bool type_ok_down(int wt, const void* w, const void* w_inj, int w_inj_type, int n_embd) noexcept {
     if (!w) return false;
     if (w_inj && w_inj_type != wt) return false;
-    if (wt == kTypeQ8_0_Id) return (n_embd % 32) == 0;
+    if (wt == kTypeQ8_0_Id || wt == kTypeQ8Planes_Id) return (n_embd % 32) == 0;
     if (wt == kTypeQ6_K_Id) return (n_embd % 256) == 0;
     if (wt == kTypeBF16_Id || wt == kTypeF16_Id) {
         if ((n_embd % 8) != 0) return false;
@@ -739,7 +768,7 @@ bool type_ok_up(int wt, const void* w, int hc_lr) noexcept {
 }
 
 size_t down_smem_bytes(int wt, int n_embd, int rows) noexcept {
-    if (wt == kTypeQ8_0_Id || wt == kTypeQ6_K_Id) {
+    if (wt == kTypeQ8_0_Id || wt == kTypeQ8Planes_Id || wt == kTypeQ6_K_Id) {
         return static_cast<size_t>(rows) * static_cast<size_t>(n_embd) +
                static_cast<size_t>(rows) * static_cast<size_t>(n_embd >> 5) * sizeof(float);
     }
@@ -820,6 +849,8 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
 
     if (w_down_type == kTypeQ8_0_Id)
         launch_down_t<kTypeQ8_0_Id>(rows, apply, quant_lo, w_down, has_inject ? w_inj : nullptr, r_io, block_out, prev_inject, w_norm, part_buf, ssg_buf, lo_f32, lo_xq, has_inject ? out_inj : nullptr, q8_cnt, n_embd, hc, hc_lr, n_out_down, eps, smem_down, stream);
+    else if (w_down_type == kTypeQ8Planes_Id)
+        launch_down_t<kTypeQ8Planes_Id>(rows, apply, quant_lo, w_down, has_inject ? w_inj : nullptr, r_io, block_out, prev_inject, w_norm, part_buf, ssg_buf, lo_f32, lo_xq, has_inject ? out_inj : nullptr, q8_cnt, n_embd, hc, hc_lr, n_out_down, eps, smem_down, stream);
     else if (w_down_type == kTypeQ6_K_Id)
         launch_down_t<kTypeQ6_K_Id>(rows, apply, quant_lo, w_down, has_inject ? w_inj : nullptr, r_io, block_out, prev_inject, w_norm, part_buf, ssg_buf, lo_f32, lo_xq, has_inject ? out_inj : nullptr, q8_cnt, n_embd, hc, hc_lr, n_out_down, eps, smem_down, stream);
     else if (w_down_type == kTypeBF16_Id)

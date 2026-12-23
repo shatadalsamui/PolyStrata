@@ -1318,6 +1318,23 @@ void Qwen4::repack_q8_planes() {
             }
             if (ok_mat(L.sh_down)) targets.push_back(&L.sh_down);
         }
+        static const bool gr_repack = []() {
+            const char* v = std::getenv("STRATA_POLY_Q8_GR_REPACK");
+            return !(v && v[0] == '0');
+        }();
+        if (gr_repack) {
+            auto ok_gr = [](const Dev& d) {
+                return d.p != nullptr && d.type == 8u && d.n_in >= 256 && (d.n_in % 256) == 0 && d.n_out >= 32;
+            };
+            for (GrWeights* gw : {&B.hc_attn, &B.hc_ffn}) {
+                if (ok_gr(gw->down_inject)) targets.push_back(&gw->down_inject);
+                else if (ok_gr(gw->down) && !gw->inject.p) targets.push_back(&gw->down);
+                else if (ok_gr(gw->down) && gw->inject.p && ok_gr(gw->inject)) {
+                    targets.push_back(&gw->down);
+                    targets.push_back(&gw->inject);
+                }
+            }
+        }
     }
     if (targets.empty()) return;
 
@@ -5316,6 +5333,14 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int slot_idx, int64_t pos, 
     const int top_blocks = qsa_top_blocks(B.idx_block);
     const int max_blocks = (int) ((pos + n) / B.idx_block);
     int q_chunk = std::max(1, std::min(n, (int) (score_floats_ / std::max(1, max_blocks))));
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    const bool fused_sel = !idx_pool && CS.idx_pool_bf16 &&
+                           q4_qsa_select_bf16_pool_can_run(score_floats_, max_blocks, top_blocks, idx_heads_, idx_dim_,
+                                                           B.idx_block, n);
+    if (fused_sel) q_chunk = n;
+#else
+    const bool fused_sel = false;
+#endif
     const size_t kv_stride = (size_t) n_kv_ * head_dim_;
     const size_t hq = (size_t) n_head_ * head_dim_;
     const size_t q4_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
@@ -5399,16 +5424,25 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int slot_idx, int64_t pos, 
         const int m = std::min(q_chunk, n - off);
         const float* iq_sub = iq_base + (size_t) off * (size_t) idx_heads_ * (size_t) idx_dim_;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-        if (!idx_pool && CS.idx_pool_bf16) {
+        if (fused_sel && q4_qsa_select_bf16_pool(iq_sub, CS.idx_pool_bf16, score_, score_floats_, max_blocks,
+                                                 qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_, top_blocks, idx_heads_,
+                                                 idx_dim_, B.idx_block, pos + off, m, st_)) {
+            // Fused BF16-TC scoring + exact running top-512 + ascending emit completed without writing score_.
+        } else if (!idx_pool && CS.idx_pool_bf16) {
             if (!q4_qsa_score_bf16_pool(iq_sub, CS.idx_pool_bf16, score_, max_blocks, max_blocks, idx_heads_,
                                         idx_dim_, B.idx_block, pos + off, m, st_, nullptr))
                 throw std::runtime_error("q4_qsa_score_bf16_pool launch failed");
-        } else
+            q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                        top_blocks, B.idx_block, pos + off, m, st_, nullptr);
+        } else {
+#else
+        {
 #endif
             q4_qsa_score(iq_sub, pool_base,
                          score_, max_blocks, max_blocks, idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, nullptr);
-        q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
-                    top_blocks, B.idx_block, pos + off, m, st_, nullptr);
+            q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                        top_blocks, B.idx_block, pos + off, m, st_, nullptr);
+        }
         // If all rows of this sub-batch still fit in VRAM ring without wrapping, attend directly from VRAM.
         if (pos + off + m <= ring) {
 #if !defined(STRATA_GPU_METAL)
@@ -6169,6 +6203,11 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         const bool hk_rec = kv_ring() > 0 && hk_recordable(B, n);
         if (hk_rec) q_chunk = std::min(q_chunk, hk_rows_per_call());
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        const bool fused_sel = !at && !hk_rec && S.idx_pool_bf16 &&
+                               qsa_sel_cap_ >= top_blocks * B.idx_block + B.idx_block - 1 &&
+                               q4_qsa_select_bf16_pool_can_run(score_floats_, max_blocks, top_blocks, idx_heads_,
+                                                               idx_dim_, B.idx_block, n);
+        if (fused_sel) q_chunk = n;
         bool try_v3_fused = q4_qsa_v3_enabled() && !hk_rec;
         bool all_v3_fused = try_v3_fused;
 #endif
@@ -6184,16 +6223,25 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                 at_c = hk_at_off_ + piece;
             }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
-            if (S.idx_pool_bf16) {
+            if (fused_sel && q4_qsa_select_bf16_pool(idx_q_ + (size_t) off * iq, S.idx_pool_bf16, score_,
+                                                     score_floats_, max_blocks, qsa_sel_ids_, qsa_sel_cap_,
+                                                     qsa_sel_count_, top_blocks, idx_heads_, idx_dim_, B.idx_block,
+                                                     pos + off, m, st_)) {
+                // Fused BF16-TC scoring + exact running top-512 + ascending emit completed without writing score_.
+            } else if (S.idx_pool_bf16) {
                 if (!q4_qsa_score_bf16_pool(idx_q_ + (size_t) off * iq, S.idx_pool_bf16, score_, max_blocks, max_blocks,
                                             idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at_c))
                     throw std::runtime_error("q4_qsa_score_bf16_pool launch failed");
+                q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                            top_blocks, B.idx_block, pos + off, m, st_, at_c);
             } else
 #endif
+            {
                 q4_qsa_score(idx_q_ + (size_t) off * iq, S.idx_pool, score_, max_blocks, max_blocks,
                              idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at_c);
-            q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
-                        top_blocks, B.idx_block, pos + off, m, st_, at_c);
+                q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                            top_blocks, B.idx_block, pos + off, m, st_, at_c);
+            }
             if (hk_rec) {
                 hk_attend(S, q_ + (size_t) off * hq, att_ + (size_t) off * hq, m, pos, n, at);
                 continue;
