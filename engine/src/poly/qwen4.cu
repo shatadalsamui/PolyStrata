@@ -4590,7 +4590,9 @@ void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel
 
 namespace {
 __device__ __forceinline__ void qsa_copy_row(uint8_t* dst, const uint8_t* src, int bytes, int lane) {
-    if ((bytes & 15) == 0) {
+    if (bytes == 32) {
+        if (lane < 2) ((uint4*) dst)[lane] = ((const uint4*) src)[lane];
+    } else if ((bytes & 15) == 0) {
         const uint4* s4 = (const uint4*) src;
         uint4* d4 = (uint4*) dst;
         for (int i = lane; i < (bytes >> 4); i += 32) d4[i] = s4[i];
@@ -4632,22 +4634,59 @@ __device__ __forceinline__ void qsa_copy_cell(const KvRows& dst, long long k, co
 // One warp a selected cell: the first warp to stamp cell c with this epoch copies its K/V row into row c of the
 // staging arrays, from the VRAM ring where the ring still holds it (c >= ring_lo), else from the pinned host copy
 // through its device mapping.  The warps that find the stamp already set leave it to that one.
+template <bool OPT>
 __global__ void q4_qsa_gather_kernel(const int32_t* __restrict__ sel_ids, int sel_cap,
                                      const int32_t* __restrict__ sel_count, int rows, uint32_t* __restrict__ stamp,
                                      uint32_t epoch, long long ring_lo, int ring, KvRows dev, KvRows host, KvRows dst,
-                                     KvRowSize sz) {
+                                     KvRowSize sz, long long skip_lt) {
     const long long w = ((long long) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int lane = threadIdx.x & 31;
-    const long long t = w / sel_cap;
-    const int j = (int) (w - t * sel_cap);
-    if (t >= rows || j >= sel_count[t]) return;
-    const long long c = sel_ids[t * sel_cap + j];
-    uint32_t old = 0;
-    if (lane == 0) old = atomicExch(stamp + c, epoch);
-    old = __shfl_sync(0xffffffffu, old, 0);
-    if (old == epoch) return;
-    const bool hit = c >= ring_lo;
-    qsa_copy_cell(dst, c, hit ? dev : host, hit ? c % ring : c, sz, !hit && sz.q4 > 0, lane);
+    if constexpr (OPT) {
+        // 1 warp per 32 selected-id entries of row t: coalesced 128B load of sel_ids, 32x fewer CTAs.
+        const int chunks_per_row = (sel_cap + 31) >> 5;
+        const long long t = w / chunks_per_row;
+        const int chunk = (int) (w - t * chunks_per_row);
+        if (t >= rows) return;
+        const int j = chunk * 32 + lane;
+        const int cnt = sel_count[t];
+        long long c = -1;
+        bool need = false;
+        if (j < sel_cap && j < cnt) {
+            c = sel_ids[t * (long long) sel_cap + j];
+            if (c >= 0 && c >= skip_lt) {
+#if defined(__CUDA_ARCH__)
+                need = (__ldcg(stamp + c) != epoch);
+#else
+                need = (stamp[c] != epoch);
+#endif
+            }
+        }
+        unsigned mask = __ballot_sync(0xffffffffu, need);
+        while (mask) {
+            const int src_lane = __ffs(mask) - 1;
+            mask &= mask - 1;
+            const long long cc = __shfl_sync(0xffffffffu, c, src_lane);
+            uint32_t old = 0;
+            if (lane == 0) old = atomicExch(stamp + cc, epoch);
+            old = __shfl_sync(0xffffffffu, old, 0);
+            if (old != epoch) {
+                const bool hit = cc >= ring_lo;
+                qsa_copy_cell(dst, cc, hit ? dev : host, hit ? cc % ring : cc, sz, !hit && sz.q4 > 0, lane);
+            }
+        }
+    } else {
+        const long long t = w / sel_cap;
+        const int j = (int) (w - t * sel_cap);
+        if (t >= rows || j >= sel_count[t]) return;
+        const long long c = sel_ids[t * (long long) sel_cap + j];
+        if (c < skip_lt) return;
+        uint32_t old = 0;
+        if (lane == 0) old = atomicExch(stamp + c, epoch);
+        old = __shfl_sync(0xffffffffu, old, 0);
+        if (old == epoch) return;
+        const bool hit = c >= ring_lo;
+        qsa_copy_cell(dst, c, hit ? dev : host, hit ? c % ring : c, sz, !hit && sz.q4 > 0, lane);
+    }
 }
 
 // One warp a selected cell: row t * sel_cap + j of `dst` takes cell sel_ids[t, j] from the ring (c >= ring_lo), else
@@ -4744,13 +4783,24 @@ void q4_qsa_gather_slots(const int32_t* sel_ids, int sel_cap, const int32_t* sel
 
 void q4_qsa_gather(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, uint32_t* stamp,
                    uint32_t epoch, long long ring_lo, int ring, KvRows dev, KvRows host, KvRows dst, KvRowSize sz,
-                   void* stream) {
+                   void* stream, long long skip_lt) {
     if (rows <= 0 || sel_cap <= 0) return;
-    const long long warps = (long long) rows * sel_cap;
+    static const bool gather_opt = []() {
+        const char* v = std::getenv("STRATA_QSA_GATHER_OPT");
+        return !v || !v[0] || v[0] != '0';
+    }();
     const int threads = 256;
-    const long long blocks = (warps * 32 + threads - 1) / threads;
-    q4_qsa_gather_kernel<<<(unsigned) blocks, threads, 0, cs(stream)>>>(sel_ids, sel_cap, sel_count, rows, stamp,
-                                                                       epoch, ring_lo, ring, dev, host, dst, sz);
+    if (gather_opt || skip_lt > 0) {
+        const long long warps = (long long) rows * ((sel_cap + 31) >> 5);
+        const long long blocks = (warps * 32 + threads - 1) / threads;
+        q4_qsa_gather_kernel<true><<<(unsigned) blocks, threads, 0, cs(stream)>>>(
+            sel_ids, sel_cap, sel_count, rows, stamp, epoch, ring_lo, ring, dev, host, dst, sz, skip_lt);
+    } else {
+        const long long warps = (long long) rows * sel_cap;
+        const long long blocks = (warps * 32 + threads - 1) / threads;
+        q4_qsa_gather_kernel<false><<<(unsigned) blocks, threads, 0, cs(stream)>>>(
+            sel_ids, sel_cap, sel_count, rows, stamp, epoch, ring_lo, ring, dev, host, dst, sz, 0);
+    }
     launched("q4_qsa_gather");
 }
 

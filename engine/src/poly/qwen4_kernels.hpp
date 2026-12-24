@@ -242,9 +242,10 @@ struct KvRowSize {
 /// The cells sel_ids [rows, sel_cap] select (sel_count [rows] each) copied into row `cell` of `dst` (its pointers are
 /// written to): from `dev`, a ring of `ring` rows, for cells >= ring_lo, else from `host` (device pointers to pinned
 /// RAM).  A cell copies once per `epoch` (stamp [cells] holds the last epoch each cell was copied in).
+/// As above; cells with id < `skip_lt` are already populated in `dst` (e.g. via bulk DMA prefetch) and are skipped.
 void q4_qsa_gather(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, uint32_t* stamp,
                    uint32_t epoch, long long ring_lo, int ring, KvRows dev, KvRows host, KvRows dst, KvRowSize sz,
-                   void* stream);
+                   void* stream, long long skip_lt = 0);
 /// A layer's cache of the cells older than the ring that a token's attend read from pinned RAM: `rows` rows in `buf`
 /// (rows as the gather's `dst`), cell_slot [cells] (the slot a cell was given) and slot_cell [rows] (the cell a slot
 /// holds, -1 none) agree for a cell it holds.  clock and added are one counter each on the card.  rows 0: none.

@@ -736,6 +736,18 @@ private:
     Mapped qsa_gm_[4];
     uint32_t* qsa_stamp_ = nullptr;
     uint32_t qsa_epoch_ = 0;
+    void* ev_qsa_gm_free_ = nullptr;       ///< st_ finished reading qsa_gm_ (and prior read()'s store_ring)
+    void* ev_qsa_pref_ready_ = nullptr;    ///< kv_stream_ finished bulk DMA of [0..qsa_gm_dma_hi_) into qsa_gm_
+    int qsa_gm_slot_ = -1;                 ///< cache slot whose cells currently reside in qsa_gm_
+    int qsa_gm_seq_ = -1;                  ///< sequence owning qsa_gm_
+    int64_t qsa_gm_last_pos_ = 0;          ///< guards against any rewind/rewrite within a layer
+    int64_t qsa_gm_skip_lt_ = 0;           ///< cells < skip_lt were bulk-DMA'd into qsa_gm_ for current layer
+    int qsa_gm_dma_slot_ = -1;             ///< target slot of the latest kv_stream_ bulk DMA prefetch
+    int qsa_gm_dma_seq_ = -1;              ///< target sequence of the latest kv_stream_ bulk DMA prefetch
+    int64_t qsa_gm_dma_hi_ = 0;            ///< row count copied into qsa_gm_ by the latest bulk DMA prefetch
+    bool qsa_gm_pref_pending_ = false;     ///< ev_qsa_pref_ready_ recorded on kv_stream_ and not yet waited by st_
+    void invalidate_qsa_gm();
+    void start_qsa_dma_prefetch(int il, int n);
     bool qsa_gather_on() const;
     mutable int qsa_warp_ = 0;   ///< HIP: the card's warp size (0 = not asked yet, -1 = unknown)
     size_t qsa_plane_bytes(int plane) const;

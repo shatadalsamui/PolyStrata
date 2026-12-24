@@ -775,6 +775,51 @@ void test_qsa_gather(std::mt19937& rng) {
         }
         std::printf("PASS qsa_gather (%s: %lld cells the bytes they hold: %lld from the ring, %lld from pinned RAM)\n", L.name,
                     checked, from_ring, from_ram);
+        // Verify skip_lt (bulk-DMA'd prefix untouched) and cross-pack same-epoch reuse.
+        {
+            const long long skip_lt = 1024;
+            for (int i = 0; i < 4; ++i)
+                if (sz.rb[i] != 0) ck(cudaMemset((void*) big.p[i], 0x5a, (size_t) N * sz.rb[i]), "zskip");
+            const uint32_t reuse_epoch = ++epoch;
+            std::vector<int32_t> ids1((size_t) 2 * CAP, 0), cnt1(2, CAP);
+            std::vector<int32_t> ids2((size_t) 2 * CAP, 0), cnt2(2, CAP);
+            for (int j = 0; j < CAP; ++j) {
+                ids1[j] = 100 + j;                 // < skip_lt (must stay 0x5a)
+                ids1[CAP + j] = (int32_t) (skip_lt + 20 + j);   // >= skip_lt from RAM
+                ids2[j] = (int32_t) (skip_lt + 20 + j);         // duplicate in pack 2 (same epoch)
+                ids2[CAP + j] = (int32_t) (ring_lo + 10 + j);   // new cell in pack 2 from ring
+            }
+            ck(cudaMemcpy(d_ids, ids1.data(), ids1.size() * 4, cudaMemcpyHostToDevice), "c");
+            ck(cudaMemcpy(d_cnt, cnt1.data(), cnt1.size() * 4, cudaMemcpyHostToDevice), "c");
+            q4_qsa_gather(d_ids, CAP, d_cnt, 2, d_stamp, reuse_epoch, ring_lo, R, dev, host, big, sz, nullptr, skip_lt);
+            ck(cudaMemcpy(d_ids, ids2.data(), ids2.size() * 4, cudaMemcpyHostToDevice), "c");
+            ck(cudaMemcpy(d_cnt, cnt2.data(), cnt2.size() * 4, cudaMemcpyHostToDevice), "c");
+            q4_qsa_gather(d_ids, CAP, d_cnt, 2, d_stamp, reuse_epoch, ring_lo, R, dev, host, big, sz, nullptr, skip_lt);
+            ck(cudaDeviceSynchronize(), "q4_qsa_gather skip/reuse");
+            for (int i = 0; i < 4; ++i) {
+                if (sz.rb[i] == 0) continue;
+                std::vector<uint8_t> got((size_t) N * sz.rb[i]);
+                ck(cudaMemcpy(got.data(), big.p[i], got.size(), cudaMemcpyDeviceToHost), "fetch");
+                for (int j = 0; j < CAP; ++j) {
+                    const uint8_t* p_skip = got.data() + (size_t) (100 + j) * sz.rb[i];
+                    for (int b = 0; b < sz.rb[i]; ++b)
+                        if (p_skip[b] != 0x5a) {
+                            std::fprintf(stderr, "FAIL qsa_gather skip_lt (%s): cell %d overwritten\n", L.name, 100 + j);
+                            std::exit(1);
+                        }
+                    const int c_ram = (int) (skip_lt + 20 + j);
+                    const int c_rng = (int) (ring_lo + 10 + j);
+                    if (std::memcmp(got.data() + (size_t) c_ram * sz.rb[i], exp[i].data() + (size_t) c_ram * sz.rb[i],
+                                    sz.rb[i]) != 0 ||
+                        std::memcmp(got.data() + (size_t) c_rng * sz.rb[i], exp[i].data() + (size_t) c_rng * sz.rb[i],
+                                    sz.rb[i]) != 0) {
+                        std::fprintf(stderr, "FAIL qsa_gather reuse (%s): plane %d mismatch\n", L.name, i);
+                        std::exit(1);
+                    }
+                }
+            }
+            std::printf("PASS qsa_gather skip_lt+reuse (%s)\n", L.name);
+        }
         for (void* p : to_free_dev) ck(cudaFree(p), "free");
         for (void* p : to_free_host) ck(cudaFreeHost(p), "free host");
     }

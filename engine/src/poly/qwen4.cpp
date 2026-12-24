@@ -276,6 +276,7 @@ Qwen4::~Qwen4() {
     if (st_) cudaStreamSynchronize(cs(st_));
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     try {   // the prompt gather's lent staging rows (a read given up leaves them mapped)
+        invalidate_qsa_gm();
         lend_give();
         for (Mapped& m : qsa_gm_) vmm_free(m);
     } catch (...) {
@@ -364,6 +365,8 @@ Qwen4::~Qwen4() {
         if (kv_use_ev_[i]) cudaEventDestroy((cudaEvent_t) kv_use_ev_[i]);
     }
     if (kv_store_ev_) cudaEventDestroy((cudaEvent_t) kv_store_ev_);
+    if (ev_qsa_gm_free_) cudaEventDestroy((cudaEvent_t) ev_qsa_gm_free_);
+    if (ev_qsa_pref_ready_) cudaEventDestroy((cudaEvent_t) ev_qsa_pref_ready_);
     if (kv_stream_) cudaStreamDestroy(cs(kv_stream_));
 }
 
@@ -2278,6 +2281,11 @@ void Qwen4::alloc_caches() {
         cudaEvent_t sev = nullptr;
         ck(cudaEventCreateWithFlags(&sev, cudaEventDisableTiming), "kv_store_ev");
         kv_store_ev_ = sev;
+        cudaEvent_t qfev = nullptr, qpev = nullptr;
+        ck(cudaEventCreateWithFlags(&qfev, cudaEventDisableTiming), "ev_qsa_gm_free");
+        ck(cudaEventCreateWithFlags(&qpev, cudaEventDisableTiming), "ev_qsa_pref_ready");
+        ev_qsa_gm_free_ = qfev;
+        ev_qsa_pref_ready_ = qpev;
         // Compute next attention CacheSlot in execution order (respecting looped core passes).
         std::vector<int> order;
         pass_ = 0;
@@ -3651,6 +3659,23 @@ bool Qwen4::qsa_gather_rows(int64_t cells) {
         qsa_stamp_ = (uint32_t*) dmalloc((size_t) most * sizeof(uint32_t), "QSA gather stamps");
         ck(cudaMemsetAsync(qsa_stamp_, 0, (size_t) most * sizeof(uint32_t), cs(st_)), "QSA gather stamps");
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (!kv_stream_) {
+        cudaStream_t kst = nullptr;
+        ck(cudaStreamCreateWithFlags(&kst, cudaStreamNonBlocking), "kv_stream (qsa dma)");
+        kv_stream_ = kst;
+    }
+    if (!ev_qsa_gm_free_) {
+        cudaEvent_t qfev = nullptr;
+        ck(cudaEventCreateWithFlags(&qfev, cudaEventDisableTiming), "ev_qsa_gm_free");
+        ev_qsa_gm_free_ = qfev;
+    }
+    if (!ev_qsa_pref_ready_) {
+        cudaEvent_t qpev = nullptr;
+        ck(cudaEventCreateWithFlags(&qpev, cudaEventDisableTiming), "ev_qsa_pref_ready");
+        ev_qsa_pref_ready_ = qpev;
+    }
+#endif
     static bool said = false;
     if (!std::exchange(said, true)) {
         std::fprintf(stderr, "strata-poly: a prompt read's QSA layers past the VRAM ring gather their cells on the card "
@@ -3661,6 +3686,7 @@ bool Qwen4::qsa_gather_rows(int64_t cells) {
 }
 
 void Qwen4::qsa_mc_clear() {
+    invalidate_qsa_gm();
     if (qsa_mc_hi_ == 0) return;
     for (const QsaCache& M : qsa_mc_)
         if (M.slot_cell)
@@ -3683,11 +3709,84 @@ bool Qwen4::qsa_gather_fits(int64_t cells) const {
     return true;
 }
 
+void Qwen4::invalidate_qsa_gm() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (qsa_gm_pref_pending_ && kv_stream_) (void) cudaStreamSynchronize(cs(kv_stream_));
+#endif
+    qsa_gm_slot_ = -1;
+    qsa_gm_seq_ = -1;
+    qsa_gm_last_pos_ = 0;
+    qsa_gm_skip_lt_ = 0;
+    qsa_gm_dma_slot_ = -1;
+    qsa_gm_dma_seq_ = -1;
+    qsa_gm_dma_hi_ = 0;
+    qsa_gm_pref_pending_ = false;
+}
+
+void Qwen4::start_qsa_dma_prefetch(int il, int n) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    static const bool dma_on = []() {
+        const char* v = std::getenv("STRATA_QSA_DMA_PREFETCH");
+        return !v || !v[0] || v[0] != '0';
+    }();
+    static const bool persist_on = []() {
+        const char* v = std::getenv("STRATA_QSA_GM_PERSIST");
+        return !v || !v[0] || v[0] != '0';
+    }();
+    if (!dma_on || !persist_on || !in_read_ || !kv_stream_ || !ev_qsa_gm_free_ || !ev_qsa_pref_ready_) return;
+    if (rows_of_ || recording_ || opt_.kv_format != KvFmt::kQ8_0 || !qsa_gather_on()) return;
+    const int ring = kv_ring();
+    if (ring <= 0 || pos_ <= ring) return;
+    const Block& B = blocks_[(size_t) il];
+    if (!B.gdn || il + 1 >= n_layer_ || blocks_[(size_t) (il + 1)].gdn) return;
+    const int next_slot = slot_of(il + 1, pass_of(il + 1));
+    if (next_slot < 0 || next_slot >= (int) slots_.size()) return;
+    const CacheSlot& NS = slots_[(size_t) next_slot];
+    const Block& NB = blocks_[(size_t) NS.il];
+    if (NB.idx_block <= 0 || !qsa_host_rows(NS) || !NS.h_k_codes || !NS.h_k_scales || !NS.h_v_codes || !NS.h_v_scales)
+        return;
+    if (!qsa_gather_fits(pos_ + n)) return;
+    if (qsa_gm_dma_slot_ == next_slot && qsa_gm_dma_seq_ == bound_) return;
+    if (qsa_gm_pref_pending_) return;
+    const int64_t dma_hi = pos_;
+    if (dma_hi <= 0) return;
+    static bool said = false;
+    if (!std::exchange(said, true)) {
+        std::fprintf(stderr, "strata-poly: QSA DMA prefetch active (slot %d, dma_hi=%lld, %.1f MiB)\n",
+                     next_slot, (long long) dma_hi, (double) ((size_t) dma_hi * qsa_row_bytes()) / (1 << 20));
+    }
+    ck(cudaStreamWaitEvent(cs(kv_stream_), (cudaEvent_t) ev_qsa_gm_free_, 0), "wait qsa_gm free");
+    const size_t crow = qsa_plane_bytes(0);
+    const size_t srow = qsa_plane_bytes(1);
+    ck(cudaMemcpyAsync((void*) qsa_gm_[0].base, NS.h_k_codes, (size_t) dma_hi * crow, cudaMemcpyHostToDevice, cs(kv_stream_)),
+       "qsa dma k_codes");
+    ck(cudaMemcpyAsync((void*) qsa_gm_[1].base, NS.h_k_scales, (size_t) dma_hi * srow, cudaMemcpyHostToDevice, cs(kv_stream_)),
+       "qsa dma k_scales");
+    ck(cudaMemcpyAsync((void*) qsa_gm_[2].base, NS.h_v_codes, (size_t) dma_hi * crow, cudaMemcpyHostToDevice, cs(kv_stream_)),
+       "qsa dma v_codes");
+    ck(cudaMemcpyAsync((void*) qsa_gm_[3].base, NS.h_v_scales, (size_t) dma_hi * srow, cudaMemcpyHostToDevice, cs(kv_stream_)),
+       "qsa dma v_scales");
+    ck(cudaEventRecord((cudaEvent_t) ev_qsa_pref_ready_, cs(kv_stream_)), "qsa dma ready");
+    qsa_gm_dma_slot_ = next_slot;
+    qsa_gm_dma_seq_ = bound_;
+    qsa_gm_dma_hi_ = dma_hi;
+    qsa_gm_pref_pending_ = true;
+#else
+    (void) il;
+    (void) n;
+#endif
+}
+
 void Qwen4::read_begins(const int32_t* tokens, int n) {
+    invalidate_qsa_gm();
     if (has_ple_ && runs(ple_layer_))
         ple_warm_pause_.store(n < 32768, std::memory_order_relaxed);
     if (pos_ < qsa_mc_hi_) qsa_mc_clear();   // the read rewrites cells the cache holds
     if (qsa_gather_on() && pos_ + n > kv_ring()) qsa_gather_rows(pos_ + n);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (ev_qsa_gm_free_ && st_)
+        ck(cudaEventRecord((cudaEvent_t) ev_qsa_gm_free_, cs(st_)), "qsa_gm free init");
+#endif
     if (!ple_direct_ || !ple_ahead_ || !has_ple_ || !runs(ple_layer_) || n < 2) return;
     ple_ahead_reset();
     ple_pr_seq_ = bound_;
@@ -5404,11 +5503,28 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int slot_idx, int64_t pos, 
                       score_, score_floats_, head_dim_, n_head_, n_kv_, rows, attn_scale_, 0, st_);
     };
     if (gather) {
+        static const bool qsa_persist_on = []() {
+            const char* v = std::getenv("STRATA_QSA_GM_PERSIST");
+            return !v || !v[0] || v[0] != '0';
+        }();
         g_dst = {{(const uint8_t*) qsa_gm_[0].base, (const uint8_t*) qsa_gm_[1].base, (const uint8_t*) qsa_gm_[2].base,
                   (const uint8_t*) qsa_gm_[3].base}};
-        if (++qsa_epoch_ == 0) {   // the stamps wrapped: none may look current
-            ck(cudaMemsetAsync(qsa_stamp_, 0, (size_t) opt_.max_context * sizeof(uint32_t), cs(st_)), "QSA stamps");
-            qsa_epoch_ = 1;
+        const bool pref_match = qsa_gm_pref_pending_ && qsa_gm_dma_slot_ == slot_idx &&
+                                qsa_gm_dma_seq_ == bound_ && qsa_gm_dma_hi_ <= pos;
+        if (qsa_gm_pref_pending_) {
+            ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_qsa_pref_ready_, 0), "wait qsa dma ready");
+            qsa_gm_pref_pending_ = false;
+        }
+        const bool reuse = qsa_persist_on && qsa_gm_slot_ == slot_idx && qsa_gm_seq_ == bound_ &&
+                           pos >= qsa_gm_last_pos_ && qsa_epoch_ != 0;
+        if (!reuse) {
+            if (++qsa_epoch_ == 0) {   // the stamps wrapped: none may look current
+                ck(cudaMemsetAsync(qsa_stamp_, 0, (size_t) opt_.max_context * sizeof(uint32_t), cs(st_)), "QSA stamps");
+                qsa_epoch_ = 1;
+            }
+            qsa_gm_slot_ = slot_idx;
+            qsa_gm_seq_ = bound_;
+            qsa_gm_skip_lt_ = pref_match ? qsa_gm_dma_hi_ : 0;
         }
     }
 #else
@@ -5462,7 +5578,7 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int slot_idx, int64_t pos, 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         if (gather) {
             q4_qsa_gather(qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_, m, qsa_stamp_, qsa_epoch_, ring_lo, ring, g_dev,
-                          g_host, g_dst, g_sz, st_);
+                          g_host, g_dst, g_sz, st_, qsa_gm_skip_lt_);
             attend_rows(g_dst, q + (size_t) off * hq, qsa_sel_ids_, qsa_sel_count_, out + (size_t) off * hq, m);
             continue;
         }
@@ -5573,6 +5689,12 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int slot_idx, int64_t pos, 
             ck(cudaStreamSynchronize(cs(st_)), "qsa token sync");
         }
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (gather) {
+        qsa_gm_last_pos_ = pos + n;
+        if (ev_qsa_gm_free_) ck(cudaEventRecord((cudaEvent_t) ev_qsa_gm_free_, cs(st_)), "qsa_gm free");
+    }
+#endif
 }
 
 void Qwen4::attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos, int n) {
@@ -6897,6 +7019,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     gr_deferred_moe_combine_ = false;
     gr_write_done_ = false;
     sh_gu_mode_ = 0;
+    start_qsa_dma_prefetch(il, n);
     if (B.has_ple) {
         ple(B, n);
         dbg("ple", il, r_, hc_dim_);
@@ -7635,6 +7758,7 @@ void Qwen4::on_eval_done(int64_t pos0, int n) {
 }
 
 void Qwen4::on_read_done(int64_t pos0, int n) {
+    invalidate_qsa_gm();
     if (dmtp_ && n > 0) {
         dmtp_early_n_ = 0;
         dmtp_in_window_out_ = false;
@@ -7662,6 +7786,7 @@ void Qwen4::on_read_done(int64_t pos0, int n) {
 }
 
 void Qwen4::on_end_read() {
+    invalidate_qsa_gm();
     ple_warm_pause_.store(false, std::memory_order_relaxed);
     prompt_end_hint_ = -1;
     if (dmtp_ && dmtp_ring_dirty_) {
@@ -7870,6 +7995,10 @@ void Qwen4::hk_init_state() {
 }
 
 void Qwen4::kv_layout_changed() {
+    invalidate_qsa_gm();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (ev_qsa_gm_free_ && st_) (void) cudaEventRecord((cudaEvent_t) ev_qsa_gm_free_, cs(st_));
+#endif
     // The attention layers are recorded with the others while the cache is whole in VRAM, and run one layer at a time
     // (streamed) while it is cut to a ring: the plan and the recordings follow.
     for (size_t il = 0; il < layers_.size() && il < blocks_.size(); ++il)
@@ -7932,6 +8061,7 @@ void Qwen4::restore_whole_from_host(int64_t pos) {
 }
 
 void Qwen4::on_reset() {
+    invalidate_qsa_gm();
     prompt_end_hint_ = -1;
     stop_ple_prefetch();
     qsa_mc_clear();
