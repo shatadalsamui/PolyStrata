@@ -200,14 +200,77 @@ void bring_in(const uint8_t* p, size_t n) {
     for (std::thread& t : more) t.join();
 }
 
+struct RecyclePool {
+    static constexpr size_t kMaxEntries = 4;
+    static constexpr size_t kMinBytes = size_t(1) << 20;
+    static constexpr size_t kMaxTotalBytes = size_t(512) << 20;
+
+    std::mutex m;
+    std::vector<std::pair<size_t, uint8_t*>> items;
+    size_t total = 0;
+
+    static bool enabled() {
+        static const bool on = [] {
+            const char* v = std::getenv("STRATA_POLY_ASYNC_MARK");
+            return !v || v[0] != '0';
+        }();
+        return on;
+    }
+
+    uint8_t* take(size_t bytes) {
+        if (!enabled() || bytes < kMinBytes) return nullptr;
+        std::lock_guard<std::mutex> l(m);
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i].first == bytes) {
+                uint8_t* p = items[i].second;
+                total -= bytes;
+                items.erase(items.begin() + (std::ptrdiff_t) i);
+                return p;
+            }
+        }
+        return nullptr;
+    }
+
+    bool give(size_t bytes, uint8_t* p) {
+        if (!enabled() || !p || bytes < kMinBytes) return false;
+        std::lock_guard<std::mutex> l(m);
+        if (items.size() >= kMaxEntries || total + bytes > kMaxTotalBytes) return false;
+        items.emplace_back(bytes, p);
+        total += bytes;
+        return true;
+    }
+
+    void clear() {
+        std::vector<std::pair<size_t, uint8_t*>> drop;
+        {
+            std::lock_guard<std::mutex> l(m);
+            drop.swap(items);
+            total = 0;
+        }
+        for (auto& kv : drop) delete[] kv.second;
+    }
+
+    ~RecyclePool() { clear(); }
+};
+
+RecyclePool& recycle_pool() {
+    static RecyclePool pool;
+    return pool;
+}
+
 }  // namespace
 
-Spill::Spill(size_t bytes) : n_(bytes) { heap_ = new (std::nothrow) uint8_t[bytes]; }
+void Spill::clear_recycle_pool() { recycle_pool().clear(); }
+
+Spill::Spill(size_t bytes) : n_(bytes) {
+    heap_ = recycle_pool().take(bytes);
+    if (!heap_) heap_ = new (std::nothrow) uint8_t[bytes];
+}
 
 // The file and its mapping go on the writer's thread: the close lets go of the file's pages and its disk blocks, which
 // a request on its way in need not wait for.
 Spill::~Spill() {
-    delete[] heap_;
+    if (heap_ && (file_ != -1 || !recycle_pool().give(n_, heap_))) delete[] heap_;
     if (file_ == -1) return;
     writer().add([view = view_, n = n_, mapping = mapping_, file = file_] {
 #ifdef _WIN32
@@ -232,6 +295,7 @@ uint8_t* Spill::data() const {
 }
 
 void Spill::release() const {
+    recycle_pool().clear();
     std::lock_guard<std::mutex> l(m_);
     if (pinned_ram_) return;
     const bool used = used_;

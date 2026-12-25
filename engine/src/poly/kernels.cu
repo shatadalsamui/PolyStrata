@@ -1374,6 +1374,13 @@ __global__ void copy2_kernel(const uint32_t* __restrict__ x0, uint32_t* __restri
     else if (i < n0 + n1) y1[i - n0] = x1[i - n0];
 }
 
+__global__ void copy_vec4_kernel(const uint4* __restrict__ src, uint4* __restrict__ dst, size_t n4) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4;
+         i += (size_t) gridDim.x * blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
 __global__ void copy3_kernel(const uint32_t* __restrict__ x0, uint32_t* __restrict__ y0, int n0,
                              const uint32_t* __restrict__ x1, uint32_t* __restrict__ y1, int n1,
                              const uint32_t* __restrict__ x2, uint32_t* __restrict__ y2, int n2) {
@@ -4517,8 +4524,15 @@ void gather_pieces(const GatherPiece* pieces, int n, void* stream) {
 }
 
 void copy2(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, void* stream) {
-    copy2_kernel<<<grid(n0 + n1, 256), 256, 0, cs(stream)>>>((const uint32_t*) x0, (uint32_t*) y0, n0,
-                                                             (const uint32_t*) x1, (uint32_t*) y1, n1);
+    if (n1 == 0 && n0 >= 4096 && (n0 & 3) == 0 &&
+        (((uintptr_t) x0 | (uintptr_t) y0) & 15u) == 0) {
+        const size_t n4 = (size_t) n0 / 4;
+        const unsigned blocks = (unsigned) std::min<size_t>((n4 + 255) / 256, 4096);
+        copy_vec4_kernel<<<blocks, 256, 0, cs(stream)>>>((const uint4*) x0, (uint4*) y0, n4);
+    } else {
+        copy2_kernel<<<grid(n0 + n1, 256), 256, 0, cs(stream)>>>((const uint32_t*) x0, (uint32_t*) y0, n0,
+                                                                 (const uint32_t*) x1, (uint32_t*) y1, n1);
+    }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("copy2: ") + cudaGetErrorString(e));
 }

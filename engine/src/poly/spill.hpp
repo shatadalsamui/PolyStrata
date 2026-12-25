@@ -34,6 +34,8 @@ public:
 
     /// Between requests, on the thread that uses data().
     void release() const;
+    /// Free any recycled heap checkpoint buffers cached for fast reuse during long prompt reads.
+    static void clear_recycle_pool();
 
     /// Keep bytes hot in host heap RAM so release() / background spill skips dropping them.
     bool pin_ram() const;

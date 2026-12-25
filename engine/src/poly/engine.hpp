@@ -600,6 +600,11 @@ public:
     virtual void set_ple_prefetch_source(const int32_t* all_tokens, int64_t total_len) {
         (void) all_tokens; (void) total_len;
     }
+    /// Hint that another multi-pack read() immediately follows this one, allowing STRATA_POLY_STAGE_PERSIST
+    /// to pre-stage layer 0 across the read() boundary instead of dropping ring_next_ at end of read().
+    void set_more_reads(bool more) { more_reads_ = more; }
+    /// Wait for any background state_out() copy launched at the end of Engine::read() (STRATA_POLY_ASYNC_MARK).
+    void finish_async_marks();
 
     /// Whether the architecture reads pictures.
     virtual bool sees() const { return false; }
@@ -2222,6 +2227,9 @@ protected:
     std::vector<uint8_t*> h_marks_;   ///< pinned: read()'s checkpoints' states after the first (mark_buffers())
     size_t h_mark_bytes_ = 0;         ///< the size of each of them
     size_t marks_wanted_ = 0;         ///< the most checkpoints after the first that a read has had
+    bool async_mark_active_ = false;  ///< true while aside_ is copying read()'s staged checkpoints into host Blobs
+    std::vector<std::pair<const uint8_t*, uint8_t*>> async_mark_jobs_;
+    std::function<void()> async_mark_fn_;
     bool in_read_ = false;            ///< true while Engine::read() / read_groups() holds staged mark pointers
     bool in_co_read_ = false;         ///< true while Engine::read() runs multi-sequence co-reads (n_co > 0)
     bool slots_table_dirty_ = true;   ///< true whenever L.slot changed since last d_slots_ upload in card_moe()
@@ -2413,6 +2421,7 @@ protected:
     size_t stage_wide1_ = 0;                      ///< stage_ring: a read's width for one layer (STRATA_POLY_STAGE_NEXT's fallback)
     bool stage_two_ = false;                      ///< stage_ring: the read widened the buffer to two layers (widen_stage())
     bool ring_next_read_ = false;                 ///< stage_ring: a read whose layers may copy the next one's experts
+    bool more_reads_ = false;                     ///< caller has another multi-pack read() immediately following
     // --stage-next without the ring (next_copy()): a layer's last call of a read copies the next layer's experts that go
     // ahead (plan_ahead()) into the staging buffer on the upload stream, and the next layer's first call finds them there.
     // Without a pinned copy of the experts (HIP, Windows) a thread gathers them meanwhile into a pinned buffer of two.

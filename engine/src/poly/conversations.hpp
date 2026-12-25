@@ -544,17 +544,18 @@ public:
     ///
     /// A state is wanted for the checkpoints the conversation would still have, had each been taken in turn as
     /// before() takes one.  A long prompt has more due than are kept, and a state can be hundreds of MiB.
-    void inside(int64_t at, int64_t n, std::vector<std::pair<int64_t, uint8_t*>>& out) {
+    void inside(int64_t at, int64_t n, std::vector<std::pair<int64_t, uint8_t*>>& out, bool include_end = false) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         out.clear();
         due_.clear();
         after_.clear();
         if (o_.checkpoints < 1) return;
         std::vector<int64_t> due;
+        const int64_t lim = include_end ? (at + n + 1) : (at + n);
         if (o_.every > 0)
-            for (int64_t p = (at / o_.every + 1) * o_.every; p < at + n; p += o_.every) due.push_back(p);
+            for (int64_t p = (at / o_.every + 1) * o_.every; p < lim; p += o_.every) due.push_back(p);
         auto add_due = [&](int64_t pos) {
-            if (pos > at && pos < at + n && !std::binary_search(due.begin(), due.end(), pos))
+            if (pos > at && pos < lim && !std::binary_search(due.begin(), due.end(), pos))
                 due.insert(std::upper_bound(due.begin(), due.end(), pos), pos);
         };
         add_due(turn_);

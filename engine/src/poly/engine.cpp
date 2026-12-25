@@ -1522,6 +1522,7 @@ void Engine::drop_file_cache(const void* p, size_t n) {
 Engine::Engine() = default;
 
 Engine::~Engine() {
+    finish_async_marks();
     step_way_forget(this);
     if (graph_stats_ && (pass_hits_ > 0 || pass_captures_ > 0)) {
         std::fprintf(stderr,
@@ -4234,9 +4235,14 @@ void Engine::shrink_cache(size_t bytes) {
         refill_.resize(keep_n);
     }
     fill_now();
-    if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert cache");
+    static const bool stage_persist_on = [] {
+        const char* v = std::getenv("STRATA_POLY_STAGE_PERSIST");
+        return !v || v[0] != '0';
+    }();
+    if (up_ && !(stage_persist_on && ring_next_il_ >= 0)) ck(cudaStreamSynchronize(cs(up_)), "the expert cache");
     sync_st("the expert cache");
-    drop_ring_next();
+    if (!(stage_persist_on && ring_next_il_ >= 0)) drop_ring_next();
+    bool ring_next_touched = false;
     struct Held {
         float recent;
         int64_t prior;
@@ -4271,12 +4277,14 @@ void Engine::shrink_cache(size_t bytes) {
         size_t& k = next[(size_t) L.trade];
         if (k < l.size() && more(x, l[k])) {
             uint8_t*& to = layers_[(size_t) l[k].il].slot[(size_t) l[k].e];
+            if (l[k].il == ring_next_il_) ring_next_touched = true;
             mirror_keep(l[k].il, l[k].e, to);   // before x's copy takes its slot
             ck(cudaMemcpyAsync(to, from, L.slot_bytes, cudaMemcpyDeviceToDevice, cs(st_)), "the expert cache");
             from = to;
             to = nullptr;
             ++k;
         } else {
+            if (x.il == ring_next_il_) ring_next_touched = true;
             mirror_keep(x.il, x.e, from);
             from = nullptr;
         }
@@ -4296,7 +4304,7 @@ void Engine::shrink_cache(size_t bytes) {
     exp_at_ = std::min(live_end, end);
     staged_il_ = -1;
     ring_il_ = -1;
-    drop_ring_next();
+    if (!(stage_persist_on && ring_next_il_ >= 0 && !ring_next_touched)) drop_ring_next();
     if (was_all_cached != all_cached()) {
         invalidate_card_moe_graphs();
         if (was_all_cached && !all_cached()) {
@@ -6904,8 +6912,11 @@ void Engine::narrow_stage() {
 }
 
 void Engine::end_read() {
+    finish_async_marks();
+    more_reads_ = false;
     full_graph_synced_ = false;
     OnCard here(device_, split_);
+    drop_ring_next();
     on_end_read();
     const bool had_lent_maps = !lent_maps_.empty();
     lend_give();
@@ -10062,6 +10073,8 @@ void Engine::save_profile() const {
 }
 
 void Engine::reset() {
+    finish_async_marks();
+    more_reads_ = false;
     full_graph_synced_ = false;
     ro_verify_ = false;
     win_ro_verify_ = false;
@@ -10070,6 +10083,7 @@ void Engine::reset() {
     burst_n_ = 0;
     clear_fused_draft();
     OnCard here(device_, split_);
+    drop_ring_next();
     ck(cudaMemsetAsync(state_, 0, state_n_ * sizeof(float), cs(st_)), "reset");
     pos_ = draft_pos_ = 0;
     ahead_pos_ = -1;
@@ -10097,7 +10111,14 @@ void Engine::refreeze_experts() {
 // The layers copy their state to pinned memory, which the card writes at its own speed, and the CPU's threads copy
 // that to dst.  Straight into dst, which is pageable, Qwen3.6's 66 MB took 44 ms with the card idle, three times in
 // a 4,833-token prompt (a conversation's checkpoints).
+void Engine::finish_async_marks() {
+    if (std::exchange(async_mark_active_, false) && aside_) aside_->finish();
+    async_mark_jobs_.clear();
+    if (next_) next_->finish_async_marks();
+}
+
 void Engine::save_state(uint8_t* dst) {
+    finish_async_marks();
     OnCard here(device_, split_);
     heal_draft_gap();
     const size_t raw_bytes = card_raw_state_bytes();
@@ -10117,6 +10138,7 @@ void Engine::save_state(uint8_t* dst) {
 }
 
 void Engine::save_raw_state(uint8_t* dst) {
+    finish_async_marks();
     OnCard here(device_, split_);
     heal_draft_gap();
     const size_t raw_bytes = card_raw_state_bytes();
@@ -10167,6 +10189,7 @@ void Engine::pack_card_state(const uint8_t* raw, uint8_t* dst) const {
 // Compact a raw checkpoint buffer into this card's idle h_state_ scratch (never overlapping in_read_ /
 // behind_states, since Settle::now() always completes before Engine::read() returns).
 void Engine::pack_state_stage(const uint8_t* raw) {
+    finish_async_marks();
     if (in_read_) throw std::logic_error("pack_state_stage: read() is still active");
     const size_t raw_bytes = card_raw_state_bytes();
     if (h_state_bytes_ < raw_bytes) {
@@ -10224,11 +10247,24 @@ void Engine::mark_buffers() {
 
 // Null for a mark without a state or a buffer (it goes straight to its state).
 std::vector<uint8_t*> Engine::stage_marks(const Mark* marks, int n_marks) {
+    finish_async_marks();
     std::vector<uint8_t*> staged((size_t) n_marks, nullptr);
     const size_t bytes = card_raw_state_bytes();
     size_t with_state = 0;
     for (int m = 0; m < n_marks; ++m)
         if (marks[m].state) ++with_state;
+    static const bool async_mark_on = [] {
+        const char* v = std::getenv("STRATA_POLY_ASYNC_MARK");
+        return !v || v[0] != '0';
+    }();
+    if (async_mark_on && with_state > 0 && bytes > 0 && h_state_bytes_ < bytes) {
+        OnCard here(device_, split_);
+        hfree(h_state_);
+        h_state_ = nullptr;
+        h_state_bytes_ = 0;
+        h_state_ = (uint8_t*) hmalloc(bytes, "pinned memory");
+        h_state_bytes_ = bytes;
+    }
     // the first goes through h_state_ once save_state() has made it the state's size
     marks_wanted_ = std::max(marks_wanted_, with_state > 0 ? with_state - 1 : 0);
     // Make the pinned buffers before the read starts: on the first request they were made only between
@@ -10257,6 +10293,7 @@ void Engine::save_last(uint8_t* dst) {
 }
 
 void Engine::load_state(const uint8_t* src, int64_t pos) {
+    finish_async_marks();
     full_graph_synced_ = false;
     if (pos < 0 || pos > opt_.max_context) throw std::logic_error("load_state: the position is outside the context");
     OnCard here(device_, split_);
@@ -10611,6 +10648,7 @@ void Engine::note_host_ram_ok() {
 
 size_t Engine::shrink_host_ram(size_t target_bytes) {
     if (target_bytes == 0) return 0;
+    finish_async_marks();
     size_t freed = 0;
     drop_next_gather();
     if (!in_read_) {
@@ -17186,11 +17224,24 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         // that half is free already.  The bus then copies the next layer's experts while this one multiplies and
         // the next one's attention runs, where it waited for the host to reach the next layer.  Only where every
         // round of both layers is one copied ahead, so no later round of either takes a half the other holds.
+        static const bool stage_persist_on = [] {
+            const char* v = std::getenv("STRATA_POLY_STAGE_PERSIST");
+            return !v || v[0] != '0';
+        }();
+        static const bool stage_next_defer = [] {
+            const char* v = std::getenv("STRATA_POLY_STAGE_NEXT_DEFER");
+            return !v || v[0] != '0';
+        }();
         Layer* LN = nullptr;
         int nx_il = -1, nx_n = 0, nx_rounds = 0;
         if (ring && !metal_ring && opt_.stage_next && ring_next_read_ && ring_next_il_ < 0 && n_early == n_round && n_round <= 2) {
             int j = il + 1;
             while (j < hi_ && !layers_[(size_t) j].moe) ++j;
+            if (j >= hi_ && stage_persist_on && more_reads_ && !next_) {
+                j = lo_;
+                while (j < hi_ && !layers_[(size_t) j].moe) ++j;
+                if (j == il) j = hi_;
+            }
             if (j < hi_) {
                 Layer& LJ = layers_[(size_t) j];
                 plan_ahead(LJ, j);
@@ -17212,9 +17263,16 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             ring_copy(*LN, LN->ahead.data() + a, std::min(ring_n, nx_n - a),
                       (ring_base + (unsigned) (n_round + k)) & 1u, n_cpu > 0);
         };
+        bool next_early_done = false;
+        const auto run_next_early = [&]() {
+            if (!LN || next_early_done) return;
+            next_early_done = true;
+            for (int k = 0; k < nx_rounds && n_round + k - 2 < 0; ++k) next_copy(k);
+        };
         const auto ring_after = [&](int r) {
             if (round_rows(r) > 0)
                 ck(cudaEventRecord((cudaEvent_t) ev_slot_free_[(ring_base + (unsigned) r) & 1u], cs(st_)), "expert staging");
+            if (stage_next_defer) run_next_early();
             const int nx = r + 2;
             if (nx < n_round && round_rows(nx) > 0 && !ring_sent[(size_t) nx]) {
                 ring_copy(L, group_.data() + round_[(size_t) nx], round_[(size_t) nx + 1] - round_[(size_t) nx],
@@ -17223,8 +17281,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             }
             if (LN && nx >= n_round && nx - n_round < nx_rounds) next_copy(nx - n_round);
         };
-        if (LN)   // the next layer's rounds whose half no round of this call takes
-            for (int k = 0; k < nx_rounds && n_round + k - 2 < 0; ++k) next_copy(k);
+        if (!stage_next_defer) run_next_early();
         for (int turn = 0; turn < n_round; ++turn) {
             const int r = kept < 0 ? (turn + from) % n_round : turn == 0 ? kept : turn - (turn <= kept ? 1 : 0);
             const int g0 = round_[(size_t) r], m = round_[(size_t) r + 1] - g0;
@@ -17320,6 +17377,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 #endif
             if (ring) ring_after(r);
         }
+        if (stage_next_defer) run_next_early();
         if (LN) {   // the next layer's call finds its rounds in the halves (moe_rows(): ring_next_mine)
             ring_next_il_ = nx_il;
             ring_next_ahead_.assign(LN->ahead.begin(), LN->ahead.end());
@@ -20843,8 +20901,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         if (im.at < pos_ + n && im.at + im.n > pos_)
             throw std::logic_error("read takes no rows of a picture: eval() does, a picture a call");
     for (int k = 0; k < n_marks; ++k)
-        if (marks[k].at <= (k ? marks[k - 1].at : 0) || marks[k].at >= n)
-            throw std::logic_error("read: the marks rise, above 0 and below the tokens read");
+        if (marks[k].at <= (k ? marks[k - 1].at : 0) || marks[k].at > n)
+            throw std::logic_error("read: the marks rise, above 0 and at most the tokens read");
 
     // the calls: up to max_rows() tokens each, and none across a mark; then each co-read's, from its row 0
     calls_.clear();
@@ -21029,7 +21087,11 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
 
-    if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
+    static const bool stage_persist_on = [] {
+        const char* v = std::getenv("STRATA_POLY_STAGE_PERSIST");
+        return !v || v[0] != '0';
+    }();
+    if (up_ && !(stage_persist_on && ring_next_il_ >= 0)) ck(cudaStreamSynchronize(cs(up_)), "read");
     sync_st("read");
     struct ResetCallGuard {
         Engine& e;
@@ -21125,10 +21187,12 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     next_read_ = opt_.stage_next && !opt_.stage_ring;
     struct NextOff {
         Engine& e;
+        bool keep_next = false;
         ~NextOff() {
             e.ring_next_read_ = false;
             e.next_read_ = false;
             e.ring_last_call_ = false;
+            if (keep_next) return;
             try {
                 e.drop_ring_next();
             } catch (...) {
@@ -21235,9 +21299,11 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 if (!last || p + 2 < n_packs) fetch(p + 2 < n_packs ? p + 2 : p % 2);
             }
         }
+        const bool keep_ring_next = stage_persist_on && more_reads_ && !next_ && !host && ring_next_il_ >= 0;
         if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
-        if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
+        if (up_ && !keep_ring_next) ck(cudaStreamSynchronize(cs(up_)), "read");
         sync_st("read");
+        if (keep_ring_next) next_off.keep_next = true;
         for (int m = 0; m < n_marks; ++m)
             if (staged[(size_t) m]) state_out(staged[(size_t) m], marks[m].state);
         if (next_ && !host) {   // the rows are in r_, a pack's in each half

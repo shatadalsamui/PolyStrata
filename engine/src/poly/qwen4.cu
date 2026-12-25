@@ -11,6 +11,7 @@
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -484,7 +485,14 @@ q4_gr_silu_kernel(const float* __restrict__ in, float* __restrict__ lo, QB* __re
 // through shared memory: quarter tiles (64 tokens x 2 streams), double buffered with cp.async in the main loop's
 // space, the first half prefetched into L2 while the gate is computed.  Each output sums its streams in ascending
 // order, as q4_gr_gate_mean_kernel does.
-template <bool QUANT>
+__device__ __forceinline__ uint32_t q4_bf16x2_to_f16x2(uint32_t u) {
+    const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(&u);
+    const float2 f = __bfloat1622float2(b);
+    const __half2 h = __floats2half2_rn(f.x, f.y);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+template <bool QUANT, bool USE_F16 = false>
 __global__ void __launch_bounds__(256, 2)
 q4_gr_up_mean_tc_kernel(const uint16_t* __restrict__ lob, const uint16_t* __restrict__ wup, const float* __restrict__ r,
                         const float* __restrict__ rs, const float* __restrict__ w_norm, float* __restrict__ mixed,
@@ -509,8 +517,12 @@ q4_gr_up_mean_tc_kernel(const uint16_t* __restrict__ lob, const uint16_t* __rest
         if (t < n) asm volatile("prefetch.global.L2 [%0];" ::"l"(r + ((size_t) t * H + c) * n_embd + d0));
     }
     float acc[16][4];
+    uint32_t acc16[16][2];
 #pragma unroll
-    for (int i = 0; i < 16; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        if constexpr (USE_F16) acc16[i][0] = acc16[i][1] = 0u;
+        else acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.0f;
+    }
 
     auto issue = [&](int s, int k0) {
 #pragma unroll
@@ -535,8 +547,27 @@ q4_gr_up_mean_tc_kernel(const uint16_t* __restrict__ lob, const uint16_t* __rest
             asm volatile("cp.async.wait_group 0;\n" ::);
         }
         __syncthreads();
-        const uint16_t* X = xs + s * BM * KS;
-        const uint16_t* W = ws + s * NC * KS;
+        uint16_t* X = xs + s * BM * KS;
+        uint16_t* W = ws + s * NC * KS;
+        if constexpr (USE_F16) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int u = tid + i * 256, row = u >> 2, part = u & 3;
+                uint4 v = *reinterpret_cast<uint4*>(X + row * KS + part * 8);
+                v.x = q4_bf16x2_to_f16x2(v.x); v.y = q4_bf16x2_to_f16x2(v.y);
+                v.z = q4_bf16x2_to_f16x2(v.z); v.w = q4_bf16x2_to_f16x2(v.w);
+                *reinterpret_cast<uint4*>(X + row * KS + part * 8) = v;
+            }
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int u = tid + i * 256, col = u >> 2, part = u & 3;
+                uint4 v = *reinterpret_cast<uint4*>(W + col * KS + part * 8);
+                v.x = q4_bf16x2_to_f16x2(v.x); v.y = q4_bf16x2_to_f16x2(v.y);
+                v.z = q4_bf16x2_to_f16x2(v.z); v.w = q4_bf16x2_to_f16x2(v.w);
+                *reinterpret_cast<uint4*>(W + col * KS + part * 8) = v;
+            }
+            __syncthreads();
+        }
 #pragma unroll
         for (int kk = 0; kk < KC; kk += 16) {
             uint32_t a0, a1, a2, a3;
@@ -550,18 +581,37 @@ q4_gr_up_mean_tc_kernel(const uint16_t* __restrict__ lob, const uint16_t* __rest
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                              : "=r"(b00), "=r"(b01), "=r"(b10), "=r"(b11)
                              : "r"((uint32_t) __cvta_generic_to_shared(W + ((nt + (m >> 1)) * 8 + (lane & 7)) * KS + kk + (m & 1) * 8)));
-                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
-                             "{%8,%9}, {%0,%1,%2,%3};\n"
-                             : "+f"(acc[nt][0]), "+f"(acc[nt][1]), "+f"(acc[nt][2]), "+f"(acc[nt][3])
-                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b00), "r"(b01));
-                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
-                             "{%8,%9}, {%0,%1,%2,%3};\n"
-                             : "+f"(acc[nt + 1][0]), "+f"(acc[nt + 1][1]), "+f"(acc[nt + 1][2]), "+f"(acc[nt + 1][3])
-                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b10), "r"(b11));
+                if constexpr (USE_F16) {
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, "
+                                 "{%6,%7}, {%0,%1};\n"
+                                 : "+r"(acc16[nt][0]), "+r"(acc16[nt][1])
+                                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b00), "r"(b01));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, "
+                                 "{%6,%7}, {%0,%1};\n"
+                                 : "+r"(acc16[nt + 1][0]), "+r"(acc16[nt + 1][1])
+                                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b10), "r"(b11));
+                } else {
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+                                 "{%8,%9}, {%0,%1,%2,%3};\n"
+                                 : "+f"(acc[nt][0]), "+f"(acc[nt][1]), "+f"(acc[nt][2]), "+f"(acc[nt][3])
+                                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b00), "r"(b01));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
+                                 "{%8,%9}, {%0,%1,%2,%3};\n"
+                                 : "+f"(acc[nt + 1][0]), "+f"(acc[nt + 1][1]), "+f"(acc[nt + 1][2]), "+f"(acc[nt + 1][3])
+                                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b10), "r"(b11));
+                }
             }
         }
         __syncthreads();
         s ^= 1;
+    }
+    if constexpr (USE_F16) {
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&acc16[i][0]));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&acc16[i][1]));
+            acc[i][0] = f0.x; acc[i][1] = f0.y; acc[i][2] = f1.x; acc[i][3] = f1.y;
+        }
     }
 
     // acc[c * 4 + dlt][i * 2 + e]: token warp*16 + g + 8i, d = d0 + dlt*8 + 2q + e; a quad (q) holds one q8 block.
@@ -4370,11 +4420,22 @@ bool q4_gr_up_mean_tc(const uint16_t* lo, const uint16_t* wup, const float* r, c
     if (!q4_device_sm80() || n <= 0 || hc != 4 || n_embd % 32 != 0 || k % 32 != 0 || !lo || !wup || !a16(lo) ||
         !a16(wup) || !a16(r) || !a16(rs) || !a8(w_norm) || !a8(mixed) || ((uintptr_t) mixed_xq & 3u) != 0)
         return false;
+    static const bool use_f16 = [] {
+        const char* v = std::getenv("STRATA_GR_UP_F16");
+        return !(v && v[0] == '0');
+    }();
     const dim3 grid((unsigned) (n_embd / 32), (unsigned) ((n + 127) / 128));
-    if (mixed_xq)
-        q4_gr_up_mean_tc_kernel<true><<<grid, 256, 0, cs(stream)>>>(lo, wup, r, rs, w_norm, mixed, (QB*) mixed_xq, n, n_embd, k);
-    else
-        q4_gr_up_mean_tc_kernel<false><<<grid, 256, 0, cs(stream)>>>(lo, wup, r, rs, w_norm, mixed, nullptr, n, n_embd, k);
+    if (mixed_xq) {
+        if (use_f16)
+            q4_gr_up_mean_tc_kernel<true, true><<<grid, 256, 0, cs(stream)>>>(lo, wup, r, rs, w_norm, mixed, (QB*) mixed_xq, n, n_embd, k);
+        else
+            q4_gr_up_mean_tc_kernel<true, false><<<grid, 256, 0, cs(stream)>>>(lo, wup, r, rs, w_norm, mixed, (QB*) mixed_xq, n, n_embd, k);
+    } else {
+        if (use_f16)
+            q4_gr_up_mean_tc_kernel<false, true><<<grid, 256, 0, cs(stream)>>>(lo, wup, r, rs, w_norm, mixed, nullptr, n, n_embd, k);
+        else
+            q4_gr_up_mean_tc_kernel<false, false><<<grid, 256, 0, cs(stream)>>>(lo, wup, r, rs, w_norm, mixed, nullptr, n, n_embd, k);
+    }
     launched("q4_gr_up_mean_tc");
     return true;
 #endif

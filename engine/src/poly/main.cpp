@@ -959,6 +959,8 @@ struct Session {
             engine.note_host_ram_ok();
             return;
         }
+        engine.finish_async_marks();
+        strata::poly::Spill::clear_recycle_pool();
         const uint64_t avail_b = avail.value_or(0);
         const uint64_t soft_b = ram_policy->soft_floor_bytes();
         const bool severe = avail_b < ram_policy->floor_bytes() / 2;
@@ -1109,7 +1111,11 @@ struct Session {
             const int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
             kept.before(i, last);
             if (text && !last) {
-                kept.inside(i, m, due);
+                static const bool async_mark_on = [] {
+                    const char* v = std::getenv("STRATA_POLY_ASYNC_MARK");
+                    return !v || v[0] != '0';
+                }();
+                kept.inside(i, m, due, async_mark_on && (i + m <= n - 1));
                 marks.clear();
                 for (const auto& d : due) marks.push_back({(int) d.first, d.second});
                 // A long prompt is one read.  Between its layers the read says how far it is, and a request that
@@ -1124,8 +1130,10 @@ struct Session {
                 };
                 // the prompts co_read holds go in the same pass as this request's first read (Strata's BCO)
                 const bool with_co = !co_read.empty();
+                engine.set_more_reads(!pictures_any && co_read.empty() && (i + m < n - 1));
                 if (!engine.read(ids.data() + i, (int) m, marks.data(), (int) marks.size(), &turn,
                                  with_co ? co_read.data() : nullptr, (int) co_read.size())) {
+                    engine.set_more_reads(false);
                     co_read.clear();
                     kept.rewind();
                     r.finish = "cancel";

@@ -3552,7 +3552,11 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         ple_wait_needed_ = false;
         return;
     }
-    if (n < kStageRows) {
+    static const bool ple_copy2_env = [] {
+        const char* v = std::getenv("STRATA_POLY_PLE_COPY2");
+        return !v || v[0] != '0';
+    }();
+    if (n < kStageRows || (ple_copy2_env && in_read_ && !async_stream)) {
         copy2(h_ple_emb_, ple_emb_, n * ple_dim_, nullptr, nullptr, 0, st_);
         ck(cudaEventRecord((cudaEvent_t) ev_ple_, cs(st_)), "ev_ple");
         ple_inflight_ = true;
